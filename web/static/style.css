@@ -124,3 +124,38 @@ h2 { font-size: 15px; color: var(--muted); margin: 20px 0 10px; text-transform: 
 }
 .event .sig { color: var(--muted); word-break: break-all; }
 .empty { color: var(--muted); font-size: 13px; }
+
+/* --- AI panel --- */
+.ai { padding: 8px 28px 48px; border-top: 1px solid var(--line); margin-top: 12px; }
+.ai-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ai-head h2 { margin: 16px 0 10px; color: var(--text); }
+.advisory {
+  font-size: 12px; color: var(--amber); border: 1px solid var(--amber);
+  border-radius: 999px; padding: 2px 10px;
+}
+.ai-head .ghost { margin-left: auto; }
+.ai-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.ai h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; margin: 14px 0 8px; }
+.ai-nodes { display: flex; flex-direction: column; gap: 4px; max-height: 360px; overflow: auto; }
+.ai-node {
+  display: grid; grid-template-columns: 1.2fr 1fr 1fr 1fr 1.4fr auto;
+  gap: 8px; font-family: ui-monospace, monospace; font-size: 12px;
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--muted);
+}
+.ai-node .n { color: var(--text); font-weight: 700; }
+.ai-node.flagged { border-color: var(--red); background: rgba(248,113,113,.10); color: var(--text); }
+.ai-node .flag { color: var(--red); font-weight: 700; }
+.ai-node .dr { color: var(--cyan); }
+.ai-campaigns { display: flex; flex-direction: column; gap: 6px; }
+.ai-camp {
+  font-family: ui-monospace, monospace; font-size: 12px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel);
+}
+.ai-camp.sev-high { border-color: var(--red); color: var(--red); }
+.ai-camp.sev-medium { border-color: var(--amber); color: var(--amber); }
+.ai-report {
+  white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px;
+  padding: 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); color: var(--text); max-height: 320px; overflow: auto;
+}

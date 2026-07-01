@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Callable, Optional
 
 from flask import Flask, jsonify, send_from_directory
@@ -28,6 +28,9 @@ from vec.log_service import TransparencyLog  # noqa: E402
 from vec.merkle import MerkleLog  # noqa: E402
 from vec.registry import Registry  # noqa: E402
 from vec.verifier import ReplayGuard, Verdict, verify_chain  # noqa: E402
+
+from vec_ai.pipeline import analyze  # noqa: E402
+from vec_ai.synth import generate_stream  # noqa: E402
 
 MEASUREMENT = "sha256:golden-runtime-v1"
 PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
@@ -248,6 +251,21 @@ def api_log_proof(index: int):
     return jsonify({
         "index": index, "proof": proof, "root": root,
         "valid": MerkleLog.verify_inclusion(record, proof, root),
+    })
+
+
+@app.route("/api/ai/analyze")
+def api_ai_analyze():
+    """
+    AI META-analysis panel (advisory, NOT evidence). Runs the one-way pipeline
+    over a rich incident stream: detector + campaigns + explainer.
+    """
+    result = analyze(generate_stream())
+    return jsonify({
+        "findings": [asdict(f) for f in result.findings],
+        "campaigns": [asdict(c) for c in result.campaigns],
+        "report": result.report,
+        "advisory": True,
     })
 
 

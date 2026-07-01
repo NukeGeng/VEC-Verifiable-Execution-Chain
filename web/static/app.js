@@ -125,4 +125,42 @@ $("#reset").addEventListener("click", async () => {
   await refreshLog(null);
 });
 
+// --- AI panel -------------------------------------------------------------- #
+function renderAI(data) {
+  const nodes = $("#ai-nodes");
+  nodes.innerHTML = "";
+  data.findings.forEach((f) => {
+    const row = document.createElement("div");
+    row.className = "ai-node" + (f.flagged ? " flagged" : "");
+    row.innerHTML = `
+      <span class="n">${f.node}</span>
+      <span>total ${f.total}</span>
+      <span>susp ${f.suspicion.toFixed(2)}</span>
+      <span>z ${f.z_robust.toFixed(2)}</span>
+      <span class="dr">${f.dominant_reason}</span>
+      ${f.flagged ? `<span class="flag">FLAGGED</span>` : ""}
+    `;
+    nodes.appendChild(row);
+  });
+
+  const camps = $("#ai-campaigns");
+  camps.innerHTML = "";
+  if (!data.campaigns.length) camps.innerHTML = `<div class="empty">Không có chiến dịch.</div>`;
+  data.campaigns.forEach((c) => {
+    const el = document.createElement("div");
+    el.className = "ai-camp sev-" + c.severity;
+    el.innerHTML = `<b>${c.severity.toUpperCase()}</b> · ${c.culprit} ·
+      ${c.count}× ${c.dominant_reason}`;
+    camps.appendChild(el);
+  });
+
+  $("#ai-report").textContent = data.report;
+}
+
+$("#ai-run").addEventListener("click", async () => {
+  $("#ai-nodes").innerHTML = `<div class="empty">Đang phân tích…</div>`;
+  const data = await getJSON("/api/ai/analyze");
+  renderAI(data);
+});
+
 refreshLog(null);

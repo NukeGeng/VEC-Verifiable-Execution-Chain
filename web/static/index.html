@@ -42,6 +42,26 @@
     </div>
   </main>
 
+  <section class="ai">
+    <div class="ai-head">
+      <h2>🤖 AI Threat Analysis</h2>
+      <span class="advisory">Advisory — phân tích META, KHÔNG phải bằng chứng</span>
+      <button id="ai-run" class="ghost">Chạy phân tích AI</button>
+    </div>
+    <div class="ai-grid">
+      <div>
+        <h3>Node findings</h3>
+        <div id="ai-nodes" class="ai-nodes"><div class="empty">Bấm "Chạy phân tích AI".</div></div>
+      </div>
+      <div>
+        <h3>Campaigns</h3>
+        <div id="ai-campaigns" class="ai-campaigns"></div>
+        <h3>Báo cáo AI</h3>
+        <pre id="ai-report" class="ai-report"></pre>
+      </div>
+    </div>
+  </section>
+
   <script src="app.js"></script>
 </body>
 </html>
