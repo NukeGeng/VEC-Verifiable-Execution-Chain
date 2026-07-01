@@ -46,10 +46,15 @@ class ReplayGuard:
 
     def check_and_record(self, link: Link) -> bool:
         """
-        TODO: return False if (node_id, session_id, counter) OR nonce already
-        seen (=> replay); otherwise record both and return True.
+        Return False if (node_id, session_id, counter) OR nonce was already seen
+        (=> replay); otherwise record both and return True.
         """
-        raise NotImplementedError
+        counter_key = (link.node_id, link.session_id, link.counter)
+        if counter_key in self._seen_counters or link.nonce in self._seen_nonces:
+            return False
+        self._seen_counters.add(counter_key)
+        self._seen_nonces.add(link.nonce)
+        return True
 
 
 def verify_chain(
@@ -78,4 +83,64 @@ def verify_chain(
     On success return Verdict(request_id, ok=True). On failure set reason,
     culprit, and evidence (the offending link.core()).
     """
-    raise NotImplementedError
+    # 1. SESSION — attestation valid, not expired, and every link binds to it.
+    if not AttestationService.verify(token, service_pub):
+        return Verdict(
+            request_id, ok=False, reason=BAD_SESSION,
+            culprit="session", evidence=[token.core()],
+        )
+    for link in chain:
+        if not session_binding_ok(token, link.session_id):
+            return Verdict(
+                request_id, ok=False, reason=BAD_SESSION,
+                culprit="session", evidence=[link.core()],
+            )
+
+    # 2. SIGNATURE — each link signed by a key known to the registry.
+    for link in chain:
+        pub = registry.public_key(link.node_id)
+        if pub is None or not crypto.verify(
+            pub, crypto.canonical(link.core()), link.signature
+        ):
+            return Verdict(
+                request_id, ok=False, reason=FORGED,
+                culprit=link.node_id, evidence=[link.core()],
+            )
+
+    # 3. CHAINING — prev_link_hash points at the actual previous link.
+    for i in range(1, len(chain)):
+        if chain[i].prev_link_hash != chain[i - 1].digest():
+            hop = f"{chain[i - 1].node_id}->{chain[i].node_id}"
+            return Verdict(
+                request_id, ok=False, reason=CHAIN_BROKEN,
+                culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
+            )
+
+    # 4. CONTINUITY — what a node received equals what the previous node sent.
+    #    Genesis (i=0) has input_hash=None, so continuity starts at i=1.
+    for i in range(1, len(chain)):
+        if chain[i].input_hash != chain[i - 1].output_hash:
+            hop = f"{chain[i - 1].node_id}->{chain[i].node_id}"
+            return Verdict(
+                request_id, ok=False, reason=TAMPER_HOP,
+                culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
+            )
+
+    # 5. POLICY — a pure forwarder must not change the payload.
+    #    input != output on a forwarder is non-repudiable proof IT tampered.
+    for link in chain:
+        if link.node_id in forwarder_ids and link.input_hash != link.output_hash:
+            return Verdict(
+                request_id, ok=False, reason=NODE_TAMPER,
+                culprit=link.node_id, evidence=[link.core()],
+            )
+
+    # 6. REPLAY — no (node, session, counter) or nonce may repeat.
+    for link in chain:
+        if not replay.check_and_record(link):
+            return Verdict(
+                request_id, ok=False, reason=REPLAY,
+                culprit=link.node_id, evidence=[link.core()],
+            )
+
+    return Verdict(request_id, ok=True)
