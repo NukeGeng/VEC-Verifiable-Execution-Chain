@@ -43,8 +43,18 @@ class AnomalyEvent:
     signature: str = ""
 
     def core(self) -> dict[str, Any]:
-        """TODO: signed fields (everything except signature)."""
-        raise NotImplementedError
+        """The signed portion of the event (everything except signature)."""
+        return {
+            "request_id": self.request_id,
+            "reason": self.reason,
+            "culprit": self.culprit,
+            "evidence": self.evidence,
+            "time": self.time,
+        }
+
+    def to_record(self) -> dict[str, Any]:
+        """Serializable form appended to the transparency log."""
+        return {**self.core(), "signature": self.signature}
 
 
 def handle_failure(
@@ -54,11 +64,24 @@ def handle_failure(
     alert: Optional[Callable[[str], None]] = None,
 ) -> AnomalyEvent:
     """
-    TODO (workflow §8.2):
-      1. build AnomalyEvent from the verdict (reason, culprit, evidence, now).
-      2. sign canonical(event.core()) with verifier_key.
-      3. log.append_record(event-as-record)   # detection is itself auditable
-      4. if alert: alert(f"[{verdict.reason}] culprit={verdict.culprit} -> {ACTIONS[...]}")
-      5. return the event. (Enforcement = caller blocks/drops per ACTIONS.)
+    Run the incident-response loop for a failed verdict (workflow §8.2).
+
+    The signed AnomalyEvent is appended to the log so the *detection itself* is
+    non-repudiable. Enforcement (block/drop) is left to the caller per ACTIONS.
     """
-    raise NotImplementedError
+    event = AnomalyEvent(
+        request_id=verdict.request_id,
+        reason=verdict.reason,
+        culprit=verdict.culprit,
+        evidence=verdict.evidence,
+        time=time.time(),
+    )
+    event.signature = crypto.sign(verifier_key, crypto.canonical(event.core()))
+
+    log.append_record(event.to_record())
+
+    if alert:
+        action = ACTIONS.get(verdict.reason, "investigate")
+        alert(f"[{verdict.reason}] culprit={verdict.culprit} -> {action}")
+
+    return event
