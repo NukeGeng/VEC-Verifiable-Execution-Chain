@@ -76,6 +76,8 @@ h2 { font-size: 15px; color: var(--muted); margin: 20px 0 10px; text-transform: 
   background: var(--panel);
 }
 .node-card.bad { border-color: var(--red); box-shadow: 0 0 0 2px rgba(248,113,113,.25); }
+.node-card.hop { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(251,191,36,.25); }
+.node-card.hop .err { color: var(--amber); }
 .node-card .role { font-weight: 700; font-size: 15px; display: flex; justify-content: space-between; }
 .node-card .role .sig.ok { color: var(--green); }
 .node-card .role .sig.no { color: var(--red); }
@@ -133,6 +135,9 @@ h2 { font-size: 15px; color: var(--muted); margin: 20px 0 10px; text-transform: 
   font-size: 12px; color: var(--amber); border: 1px solid var(--amber);
   border-radius: 999px; padding: 2px 10px;
 }
+.ai-src { font-size: 12px; color: var(--muted); }
+.ai-src.live { color: var(--green); }
+.ai-src.synth { color: var(--amber); }
 .ai-head .ghost { margin-left: auto; }
 .ai-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
 .ai h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; margin: 14px 0 8px; }

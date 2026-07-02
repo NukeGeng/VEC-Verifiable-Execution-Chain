@@ -3,15 +3,27 @@
 const $ = (sel) => document.querySelector(sel);
 const short = (h) => (h ? String(h).slice(0, 8) : "—");
 
+// Hop reasons implicate BOTH end nodes (investigate both ends) — styled as an
+// implicated hop, distinct from a single guilty node.
+const HOP_REASONS = ["TAMPER_HOP", "CHAIN_BROKEN"];
+
 async function getJSON(url) {
   const res = await fetch(url);
   return res.json();
 }
 
-// A link is the culprit if its node_id appears in the verdict culprit string
-// (covers both "middle" and hop culprits like "middle->backend").
-function isCulprit(verdict, role) {
-  return !verdict.ok && verdict.culprit && verdict.culprit.includes(role);
+// Exact membership in the verdict's structured culprit_nodes list — never
+// substring matching (a hop label like "middle->backend" must not flag a node
+// merely because its name appears inside the string).
+function culpritState(verdict, role) {
+  const implicated =
+    !verdict.ok &&
+    Array.isArray(verdict.culprit_nodes) &&
+    verdict.culprit_nodes.includes(role);
+  return {
+    implicated,
+    isHop: implicated && HOP_REASONS.includes(verdict.reason),
+  };
 }
 
 function renderVerdict(verdict) {
@@ -26,17 +38,19 @@ function renderChain(chain, verdict) {
   const strip = $("#chain");
   strip.innerHTML = "";
   chain.forEach((link, i) => {
-    const bad = isCulprit(verdict, link.role);
+    const state = culpritState(verdict, link.role);
     const card = document.createElement("div");
-    card.className = "node-card" + (bad ? " bad" : "");
+    card.className =
+      "node-card" + (state.implicated ? (state.isHop ? " hop" : " bad") : "");
     const sigCls = link.verified ? "ok" : "no";
     const sigCh = link.verified ? "✔" : "✘";
+    const label = state.isHop ? `hop: ${verdict.reason}` : verdict.reason;
     card.innerHTML = `
       <div class="role">${link.role}<span class="sig ${sigCls}">${sigCh}</span></div>
       <div class="kv">counter = ${link.counter}</div>
       <div class="kv">in&nbsp;&nbsp;= ${short(link.input_hash)}</div>
       <div class="kv">out = ${short(link.output_hash)}</div>
-      ${bad ? `<div class="err">◄ ${verdict.reason}</div>` : ""}
+      ${state.implicated ? `<div class="err">◄ ${label}</div>` : ""}
     `;
     strip.appendChild(card);
     if (i < chain.length - 1) {
@@ -72,21 +86,27 @@ function renderEvent(anomaly) {
   ev.className = "event";
   ev.innerHTML = `
     <div><b>${anomaly.reason}</b> · culprit = ${anomaly.culprit}</div>
-    <div>request = ${anomaly.request_id.slice(0, 12)}…</div>
+    <div>request = ${String(anomaly.request_id).slice(0, 12)}…</div>
     <div class="sig">sig ${short(anomaly.signature)} (đã ký bởi Verifier, non-repudiable)</div>
   `;
   box.prepend(ev);
 }
 
-async function refreshLog(scenarioLog) {
+async function refreshLog(logDemo) {
   const data = await getJSON("/api/log");
   const rootEl = $("#log-root");
-  const tampered = scenarioLog && scenarioLog.tampered;
+  const tampered = logDemo && logDemo.tampered;
   rootEl.className = "log-root" + (tampered ? " tampered" : "");
-  rootEl.innerHTML = `root = ${data.root}<br/>size = ${data.size}` +
-    (tampered
-      ? `<br/><b>⚠ LOG_TAMPER: root ≠ checkpoint (${short(scenarioLog.published_root)})</b>`
-      : "");
+  let html = `root = ${data.root}<br/>size = ${data.size}`;
+  if (data.published_root) {
+    html += `<br/>checkpoint = ${short(data.published_root)} (đã ký` +
+      `${data.matches_checkpoint ? ", khớp root" : " — LỆCH ROOT!"})`;
+  }
+  if (tampered) {
+    html += `<br/><b>⚠ LOG_TAMPER (mô phỏng trên log riêng): root ` +
+      `${short(logDemo.recomputed_root)} ≠ checkpoint ${short(logDemo.published_root)}</b>`;
+  }
+  rootEl.innerHTML = html;
 
   const leaves = $("#log-leaves");
   leaves.innerHTML = "";
@@ -109,7 +129,7 @@ async function runScenario(n) {
   renderChain(data.chain, data.verdict);
   renderDiff(data.payload, data.delivered);
   renderEvent(data.anomaly);
-  await refreshLog(data.log);
+  await refreshLog(data.log_demo);
 }
 
 document.querySelectorAll(".scn").forEach((btn) =>
@@ -127,6 +147,12 @@ $("#reset").addEventListener("click", async () => {
 
 // --- AI panel -------------------------------------------------------------- #
 function renderAI(data) {
+  const src = $("#ai-source");
+  src.textContent = data.source === "live-log"
+    ? `nguồn: log THẬT của phiên (${data.event_count} sự cố đã chứng minh)`
+    : `nguồn: dữ liệu mô phỏng (log thật chưa đủ sự cố)`;
+  src.className = "ai-src " + (data.source === "live-log" ? "live" : "synth");
+
   const nodes = $("#ai-nodes");
   nodes.innerHTML = "";
   data.findings.forEach((f) => {

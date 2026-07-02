@@ -1,9 +1,9 @@
 """
-server.py — Flask visualizer for VEC (chain strip + Merkle log).
+server.py — Flask visualizer for VEC (chain strip + Merkle log + AI panel).
 
-Reuses vec.* — no crypto/verification logic is re-implemented here. Runs the 5
-demo scenarios and returns JSON so the frontend can draw the chain and log and
-colour the tampered node/hop RED.
+The scenario logic lives in scenarios.py (shared with demo.py so the CLI and
+the web UI always tell the same story); this file only serializes outcomes to
+JSON. Reuses vec.* — no crypto/verification logic is re-implemented here.
 
 Run:  python web/server.py   ->  http://127.0.0.1:5000   (offline, localhost only)
 """
@@ -12,89 +12,45 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import asdict, dataclass
-from typing import Any, Callable, Optional
+from dataclasses import asdict
+from typing import Any
 
 from flask import Flask, jsonify, send_from_directory
 
 # Make the project root importable when run as `python web/server.py`.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import scenarios  # noqa: E402
+from scenarios import Env  # noqa: E402
 from vec import crypto  # noqa: E402
-from vec.attestation import AttestationService  # noqa: E402
-from vec.chain import Envelope, Identity, Link, Node, build_chain  # noqa: E402
-from vec.incident import handle_failure  # noqa: E402
-from vec.log_service import TransparencyLog  # noqa: E402
+from vec.chain import Link  # noqa: E402
 from vec.merkle import MerkleLog  # noqa: E402
-from vec.registry import Registry  # noqa: E402
-from vec.verifier import ReplayGuard, Verdict, verify_chain  # noqa: E402
-
-from vec_ai.pipeline import analyze  # noqa: E402
+from vec.verifier import Verdict  # noqa: E402
+from vec_ai.pipeline import AnalysisResult, analyze, load_anomaly_events  # noqa: E402
 from vec_ai.synth import generate_stream  # noqa: E402
-
-MEASUREMENT = "sha256:golden-runtime-v1"
-PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 
+# One shared session environment; /api/reset swaps it atomically. Handlers take
+# a local snapshot (env = ENV) so an in-flight request keeps a consistent view
+# even if a reset lands mid-request.
+ENV: Env = scenarios.bootstrap()
 
-# --------------------------------------------------------------------------- #
-# Shared, persistent environment (so the Merkle log accumulates across clicks)
-# --------------------------------------------------------------------------- #
-
-@dataclass
-class Env:
-    ids: dict[str, Identity]
-    reg: Registry
-    svc_pub: Any
-    token: Any
-    verifier_priv: Any
-    verifier_pub: Any
-    log: TransparencyLog
-
-
-def _bootstrap() -> Env:
-    reg = Registry()
-    ids = {name: Identity.create(name) for name in ("client", "middle", "backend")}
-    for identity in ids.values():
-        reg.register(identity)
-
-    svc_priv, _ = crypto.generate_keypair()
-    svc = AttestationService(svc_priv)
-    reg.register_public("attestation-service", svc.public_key)
-    token = svc.attest("client", measurement=MEASUREMENT)
-
-    verifier_priv, verifier_pub = crypto.generate_keypair()
-    log_priv, _ = crypto.generate_keypair()
-    return Env(ids, reg, svc.public_key, token, verifier_priv, verifier_pub,
-               TransparencyLog(log_priv))
-
-
-ENV = _bootstrap()
+# The AI analysis is deterministic for a given input, so cache per
+# (source, event count) instead of re-fitting the model (and re-calling the
+# LLM, if a key is set) on every click.
+_AI_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+_AI_MIN_LIVE_EVENTS = 3
 
 
 # --------------------------------------------------------------------------- #
-# Helpers
+# Serialization helpers
 # --------------------------------------------------------------------------- #
 
-def _make_chain(
-    *,
-    transform: Optional[Callable[[Any], Any]] = None,
-    honest_report: bool = True,
-):
-    client = Node(ENV.ids["client"], is_forwarder=False)
-    middle = Node(
-        ENV.ids["middle"], transform=transform, honest_report=honest_report,
-        is_forwarder=True,
-    )
-    backend = Node(ENV.ids["backend"], is_forwarder=False)
-    return build_chain(client, [middle, backend], PAYLOAD,
-                       session_id=ENV.token.session_id)
-
-
-def _link_record(link: Link) -> dict[str, Any]:
-    pub = ENV.reg.public_key(link.node_id)
+def _link_record(env: Env, link: Link) -> dict[str, Any]:
+    """Link.to_record() + a per-link signature flag + role for the frontend."""
+    pub = env.reg.public_key(link.node_id)
     verified = pub is not None and crypto.verify(
         pub, crypto.canonical(link.core()), link.signature
     )
@@ -105,107 +61,22 @@ def _link_record(link: Link) -> dict[str, Any]:
 
 
 def _verdict_dict(v: Verdict) -> dict[str, Any]:
-    return {"ok": v.ok, "reason": v.reason, "culprit": v.culprit,
-            "evidence": v.evidence}
-
-
-def _verify(result) -> Verdict:
-    return verify_chain(
-        result.request_id, result.links, result.forwarder_ids,
-        ENV.reg, ENV.token, ENV.svc_pub, ReplayGuard(),
-    )
-
-
-def _log_state() -> dict[str, Any]:
-    return {"root": ENV.log.current_root(), "size": len(ENV.log.tree)}
-
-
-def _finish(result, verdict: Verdict, delivered: Any) -> dict[str, Any]:
-    """Append envelope (honest) or record the signed anomaly (fail); build reply."""
-    anomaly = None
-    if verdict.ok:
-        record = Envelope(result.request_id, result.session_id, delivered,
-                          result.links).to_record()
-        ENV.log.append_record(record)
-    else:
-        event = handle_failure(verdict, ENV.verifier_priv, ENV.log)
-        anomaly = event.to_record()
-
     return {
-        "payload": PAYLOAD,
-        "delivered": delivered,
-        "chain": [_link_record(link) for link in result.links],
-        "verdict": _verdict_dict(verdict),
-        "log": _log_state(),
-        "anomaly": anomaly,
+        "ok": v.ok, "reason": v.reason, "culprit": v.culprit,
+        "culprit_nodes": v.culprit_nodes, "evidence": v.evidence,
     }
 
 
-# --------------------------------------------------------------------------- #
-# Scenarios
-# --------------------------------------------------------------------------- #
-
-def _scenario_1():
-    result = _make_chain()
-    return _finish(result, _verify(result), result.delivered_payload)
-
-
-def _scenario_2():
-    result = _make_chain(transform=lambda p: {**p, "amount": 999_999})
-    return _finish(result, _verify(result), result.delivered_payload)
-
-
-def _scenario_3():
-    result = _make_chain(transform=lambda p: {**p, "amount": 999_999},
-                         honest_report=False)
-    return _finish(result, _verify(result), result.delivered_payload)
-
-
-def _scenario_4():
-    result = _make_chain()
-    evil = Identity.create("evil")
-    orig = result.links[1]
-    bad = Link(
-        node_id="evil", prev_link_hash=orig.prev_link_hash,
-        input_hash=orig.input_hash, output_hash=orig.output_hash,
-        session_id=orig.session_id, counter=orig.counter, nonce=orig.nonce,
-        timestamp=orig.timestamp,
-    )
-    bad.signature = crypto.sign(evil.private_key, crypto.canonical(bad.core()))
-    result.links[1] = bad
-    return _finish(result, _verify(result), result.delivered_payload)
-
-
-def _scenario_5():
-    result = _make_chain()
-    record = Envelope(result.request_id, result.session_id,
-                      result.delivered_payload, result.links).to_record()
-    index, _ = ENV.log.append_record(record)
-    cp = ENV.log.checkpoint()          # published, signed root
-    published_root = cp.root
-
-    ENV.log.tree.tamper_record(index, {**record, "chain": ["TAMPERED"]})
-    new_root = ENV.log.current_root()
-
-    verdict = Verdict(
-        request_id=result.request_id, ok=False, reason="LOG_TAMPER",
-        culprit="log-operator",
-        evidence=[{"published_root": published_root, "recomputed_root": new_root}],
-    )
-    event = handle_failure(verdict, ENV.verifier_priv, ENV.log)
+def _log_state(env: Env) -> dict[str, Any]:
+    """Current root + latest PUBLISHED checkpoint root (the signed anchor)."""
+    current = env.log.current_root()
+    published = env.checkpoint.root if env.checkpoint else None
     return {
-        "payload": PAYLOAD,
-        "delivered": result.delivered_payload,
-        "chain": [_link_record(link) for link in result.links],
-        "verdict": _verdict_dict(verdict),
-        "log": {**_log_state(), "published_root": published_root,
-                "tampered": new_root != published_root},
-        "anomaly": event.to_record(),
+        "root": current,
+        "size": len(env.log.tree),
+        "published_root": published,
+        "matches_checkpoint": published is None or current == published,
     }
-
-
-SCENARIOS = {1: _scenario_1, 2: _scenario_2, 3: _scenario_3,
-             4: _scenario_4, 5: _scenario_5}
 
 
 # --------------------------------------------------------------------------- #
@@ -213,68 +84,111 @@ SCENARIOS = {1: _scenario_1, 2: _scenario_2, 3: _scenario_3,
 # --------------------------------------------------------------------------- #
 
 @app.route("/")
-def index():
+def index() -> Any:
+    """Serve the single-page visualizer."""
     return send_from_directory(STATIC_DIR, "index.html")
 
 
 @app.route("/api/scenario/<int:n>")
-def api_scenario(n: int):
-    if n not in SCENARIOS:
+def api_scenario(n: int) -> Any:
+    """Run demo scenario n (1..5) and return its structured outcome."""
+    env = ENV
+    if n not in scenarios.SCENARIO_TITLES:
         return jsonify({"error": "scenario must be 1..5"}), 404
-    return jsonify({"scenario": n, **SCENARIOS[n]()})
+    outcome = scenarios.run_scenario(env, n)
+    return jsonify({
+        "scenario": n,
+        "title": outcome.title,
+        "payload": outcome.payload,
+        "delivered": outcome.delivered,
+        "chain": [_link_record(env, link) for link in outcome.links],
+        "verdict": _verdict_dict(outcome.verdict),
+        "log": _log_state(env),
+        "log_demo": outcome.log_demo,
+        "anomaly": outcome.anomaly.to_record() if outcome.anomaly else None,
+    })
 
 
 @app.route("/api/log")
-def api_log():
-    tree = ENV.log.tree
+def api_log() -> Any:
+    """Shared transparency log: leaves + current root + published checkpoint."""
+    env = ENV
+    tree = env.log.tree
     leaves = []
     for i in range(len(tree)):
         rec = tree.get_record(i)
+        is_dict = isinstance(rec, dict)
         leaves.append({
             "index": i,
-            "request_id": rec.get("request_id", "?") if isinstance(rec, dict) else "?",
-            "reason": rec.get("reason") if isinstance(rec, dict) else None,
-            "time": rec.get("time") if isinstance(rec, dict) else None,
+            "request_id": rec.get("request_id", "?") if is_dict else "?",
+            "reason": rec.get("reason") if is_dict else None,
+            "time": rec.get("time") if is_dict else None,
         })
-    return jsonify({"root": ENV.log.current_root(), "size": len(tree),
-                    "leaves": leaves})
+    return jsonify({**_log_state(env), "leaves": leaves})
 
 
 @app.route("/api/log/proof/<int:index>")
-def api_log_proof(index: int):
-    tree = ENV.log.tree
+def api_log_proof(index: int) -> Any:
+    """
+    Inclusion proof verified against the PUBLISHED signed checkpoint root —
+    not the recomputed live root — so a tampered leaf shows valid=false.
+    """
+    env = ENV
+    tree = env.log.tree
     if not (0 <= index < len(tree)):
         return jsonify({"error": "index out of range"}), 404
+    if env.checkpoint is None:
+        return jsonify({"error": "no published checkpoint yet"}), 409
+
     record = tree.get_record(index)
     proof = tree.inclusion_proof(index)
-    root = ENV.log.current_root()
+    anchor = env.checkpoint.root
     return jsonify({
-        "index": index, "proof": proof, "root": root,
-        "valid": MerkleLog.verify_inclusion(record, proof, root),
+        "index": index,
+        "proof": proof,
+        "root": anchor,
+        "current_root": env.log.current_root(),
+        "valid": MerkleLog.verify_inclusion(record, proof, anchor),
     })
 
 
 @app.route("/api/ai/analyze")
-def api_ai_analyze():
+def api_ai_analyze() -> Any:
     """
-    AI META-analysis panel (advisory, NOT evidence). Runs the one-way pipeline
-    over a rich incident stream: detector + campaigns + explainer.
+    AI META-analysis (advisory, NOT evidence) over AnomalyEvents the verifier
+    already proved into the LIVE shared log. Falls back to a clearly labelled
+    synthetic stream when the session has too few real incidents to analyze.
     """
-    result = analyze(generate_stream())
+    env = ENV
+    events = load_anomaly_events(env.log)
+    if len(events) >= _AI_MIN_LIVE_EVENTS:
+        source = "live-log"
+    else:
+        source, events = "synthetic-demo", generate_stream()
+
+    cache_key = (source, len(events))
+    if cache_key not in _AI_CACHE:
+        result: AnalysisResult = analyze(events)
+        _AI_CACHE[cache_key] = {
+            "findings": [asdict(f) for f in result.findings],
+            "campaigns": [asdict(c) for c in result.campaigns],
+            "report": result.report,
+        }
     return jsonify({
-        "findings": [asdict(f) for f in result.findings],
-        "campaigns": [asdict(c) for c in result.campaigns],
-        "report": result.report,
+        **_AI_CACHE[cache_key],
+        "source": source,
+        "event_count": len(events),
         "advisory": True,
     })
 
 
 @app.route("/api/reset")
-def api_reset():
-    """Rebuild the environment (fresh log) — handy for a clean demo run."""
+def api_reset() -> Any:
+    """Rebuild the environment (fresh log) — a clean demo run."""
     global ENV
-    ENV = _bootstrap()
-    return jsonify({"ok": True, **_log_state()})
+    ENV = scenarios.bootstrap()
+    _AI_CACHE.clear()
+    return jsonify({"ok": True, **_log_state(ENV)})
 
 
 if __name__ == "__main__":

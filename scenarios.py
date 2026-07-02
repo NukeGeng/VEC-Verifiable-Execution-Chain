@@ -1,0 +1,283 @@
+"""
+scenarios.py — shared scenario engine for the VEC demo surfaces.
+
+demo.py (CLI) and web/server.py (Flask) MUST tell the same story: same
+bootstrap, same five scenarios, same verdicts (CLAUDE.md definition of done).
+This module is the single implementation; the CLI renders ANSI and the web
+renders JSON from the same structured ScenarioOutcome.
+
+Environment invariants kept here so both surfaces inherit them:
+  * golden measurements are REGISTERED before any attestation (no
+    trust-on-first-use hole);
+  * the session token is refreshed near expiry (re-attest, workflow §8.1);
+  * ONE persistent ReplayGuard serves all requests in the env;
+  * a signed checkpoint is published after EVERY log append, so inclusion
+    proofs can always be verified against a published anchor;
+  * scenario 5 demonstrates log tampering on a SCRATCH log — it never corrupts
+    the shared transparency log.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from vec import crypto
+from vec.attestation import AttestationService, AttestationToken
+from vec.chain import ChainResult, Envelope, Identity, Link, Node, build_chain
+from vec.incident import AnomalyEvent, handle_failure
+from vec.log_service import Checkpoint, TransparencyLog
+from vec.merkle import MerkleLog
+from vec.registry import Registry
+from vec.verifier import LOG_TAMPER, ReplayGuard, Verdict, verify_chain
+
+MEASUREMENT = "sha256:golden-runtime-v1"
+PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
+NODE_NAMES = ("client", "middle", "backend")
+
+SCENARIO_TITLES = {
+    1: "Đường trung thực (honest path)",
+    2: "Middle sửa payload + ký TRUNG THỰC → NODE_TAMPER",
+    3: "Middle sửa payload + NÓI DỐI → TAMPER_HOP",
+    4: "Link ký bằng khóa LẠ (không trong registry) → FORGED",
+    5: "Kẻ vận hành sửa LOG cũ → root đổi ≠ checkpoint (LOG_TAMPER)",
+}
+
+
+def tamper_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """The demo attack: inflate the transfer amount."""
+    return {**payload, "amount": 999_999}
+
+
+# --------------------------------------------------------------------------- #
+# Environment
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Env:
+    """Phase 0+1 state shared by every scenario run in one session."""
+    ids: dict[str, Identity]
+    reg: Registry
+    svc: AttestationService
+    token: AttestationToken
+    verifier_priv: Any
+    verifier_pub: Any
+    log: TransparencyLog
+    guard: ReplayGuard
+    checkpoint: Optional[Checkpoint] = None  # latest published checkpoint
+
+    @property
+    def svc_pub(self) -> Any:
+        return self.svc.public_key
+
+
+def bootstrap() -> Env:
+    """Keys, registry, golden measurements, attested session, log, guard."""
+    reg = Registry()
+    ids = {name: Identity.create(name) for name in NODE_NAMES}
+    for identity in ids.values():
+        reg.register(identity)
+
+    svc_priv, _ = crypto.generate_keypair()
+    svc = AttestationService(
+        svc_priv,
+        expected_measurements={name: MEASUREMENT for name in NODE_NAMES},
+    )
+    reg.register_public("attestation-service", svc.public_key)
+    token = svc.attest("client", measurement=MEASUREMENT)
+
+    verifier_priv, verifier_pub = crypto.generate_keypair()
+    log_priv, _ = crypto.generate_keypair()
+    return Env(
+        ids=ids, reg=reg, svc=svc, token=token,
+        verifier_priv=verifier_priv, verifier_pub=verifier_pub,
+        log=TransparencyLog(log_priv), guard=ReplayGuard(),
+    )
+
+
+def fresh_token(env: Env, margin_seconds: float = 60.0) -> AttestationToken:
+    """Re-attest when the session token nears expiry (§8.1 BAD_SESSION action)."""
+    if time.time() >= env.token.valid_until - margin_seconds:
+        env.token = env.svc.attest("client", measurement=MEASUREMENT)
+    return env.token
+
+
+def make_chain(
+    env: Env,
+    *,
+    transform: Optional[Callable[[Any], Any]] = None,
+    honest_report: bool = True,
+) -> ChainResult:
+    """Run one request client -> middle -> backend under the current session."""
+    token = fresh_token(env)
+    client = Node(env.ids["client"], is_forwarder=False)
+    middle = Node(
+        env.ids["middle"], transform=transform, honest_report=honest_report,
+        is_forwarder=True,
+    )
+    backend = Node(env.ids["backend"], is_forwarder=False)
+    return build_chain(
+        client, [middle, backend], PAYLOAD, session_id=token.session_id
+    )
+
+
+def forge_link(orig: Link, signer: Identity) -> Link:
+    """Rebuild a link under a different (unregistered) identity — attack T4."""
+    bad = Link(
+        node_id=signer.name,
+        prev_link_hash=orig.prev_link_hash,
+        input_hash=orig.input_hash,
+        output_hash=orig.output_hash,
+        session_id=orig.session_id,
+        counter=orig.counter,
+        nonce=orig.nonce,
+        timestamp=orig.timestamp,
+    )
+    bad.signature = crypto.sign(signer.private_key, crypto.canonical(bad.core()))
+    return bad
+
+
+def verify(env: Env, result: ChainResult) -> Verdict:
+    """Audit a chain with the env's persistent replay guard."""
+    return verify_chain(
+        result.request_id, result.links, result.forwarder_ids,
+        env.reg, env.token, env.svc_pub, env.guard,
+    )
+
+
+def publish_checkpoint(env: Env) -> Checkpoint:
+    """Publish (and remember) a signed checkpoint over the shared log."""
+    env.checkpoint = env.log.checkpoint()
+    return env.checkpoint
+
+
+def log_envelope(env: Env, result: ChainResult) -> int:
+    """Append a completed request envelope, then publish a checkpoint."""
+    record = Envelope(
+        result.request_id, result.session_id, result.delivered_payload,
+        result.links,
+    ).to_record()
+    index, _ = env.log.append_record(record)
+    publish_checkpoint(env)
+    return index
+
+
+def record_incident(
+    env: Env, verdict: Verdict, alert: Optional[Callable[[str], None]] = None
+) -> AnomalyEvent:
+    """Signed AnomalyEvent into the shared log + fresh checkpoint over it."""
+    event = handle_failure(verdict, env.verifier_priv, env.log, alert=alert)
+    publish_checkpoint(env)
+    return event
+
+
+# --------------------------------------------------------------------------- #
+# Scenario outcomes
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class ScenarioOutcome:
+    scenario: int
+    title: str
+    payload: Any
+    delivered: Any
+    links: list[Link]
+    verdict: Verdict
+    anomaly: Optional[AnomalyEvent] = None
+    # scenario 5 only: the scratch-log tampering demonstration
+    log_demo: Optional[dict[str, Any]] = None
+
+
+def _run_verified(
+    env: Env, n: int, alert: Optional[Callable[[str], None]],
+    *,
+    transform: Optional[Callable[[Any], Any]] = None,
+    honest_report: bool = True,
+    forge_at: Optional[int] = None,
+) -> ScenarioOutcome:
+    """Common body for scenarios 1-4: build, (maybe) attack, verify, record."""
+    result = make_chain(env, transform=transform, honest_report=honest_report)
+    if forge_at is not None:
+        result.links[forge_at] = forge_link(
+            result.links[forge_at], Identity.create("evil")
+        )
+    verdict = verify(env, result)
+
+    anomaly: Optional[AnomalyEvent] = None
+    if verdict.ok:
+        log_envelope(env, result)
+    else:
+        anomaly = record_incident(env, verdict, alert)
+
+    return ScenarioOutcome(
+        scenario=n, title=SCENARIO_TITLES[n],
+        payload=PAYLOAD, delivered=result.delivered_payload,
+        links=result.links, verdict=verdict, anomaly=anomaly,
+    )
+
+
+def _run_log_tamper(
+    env: Env, alert: Optional[Callable[[str], None]]
+) -> ScenarioOutcome:
+    """
+    Scenario 5 — a malicious log operator rewrites a stored leaf. Runs on a
+    SCRATCH log so the shared transparency log stays intact; the detection
+    (signed AnomalyEvent) still lands in the shared log.
+    """
+    result = make_chain(env)
+    record = Envelope(
+        result.request_id, result.session_id, result.delivered_payload,
+        result.links,
+    ).to_record()
+
+    scratch_priv, _ = crypto.generate_keypair()
+    scratch = TransparencyLog(scratch_priv)
+    index, _ = scratch.append_record(record)
+    scratch.append_record({"request_id": "r2", "note": "another request"})
+
+    cp = scratch.checkpoint()  # published, signed root over the full tree
+    proof = scratch.tree.inclusion_proof(index)
+    proof_valid_before = MerkleLog.verify_inclusion(record, proof, cp.root)
+
+    scratch.tree.tamper_record(index, {**record, "chain": ["TAMPERED"]})
+    new_root = scratch.current_root()
+
+    verdict = Verdict(
+        request_id=result.request_id, ok=False, reason=LOG_TAMPER,
+        culprit="log-operator",
+        evidence=[{"published_root": cp.root, "recomputed_root": new_root}],
+    )
+    anomaly = record_incident(env, verdict, alert)
+
+    return ScenarioOutcome(
+        scenario=5, title=SCENARIO_TITLES[5],
+        payload=PAYLOAD, delivered=result.delivered_payload,
+        links=result.links, verdict=verdict, anomaly=anomaly,
+        log_demo={
+            "index": index,
+            "published_root": cp.root,
+            "recomputed_root": new_root,
+            "proof_valid_before": proof_valid_before,
+            "tampered": new_root != cp.root,
+        },
+    )
+
+
+def run_scenario(
+    env: Env, n: int, alert: Optional[Callable[[str], None]] = None
+) -> ScenarioOutcome:
+    """Run scenario 1..5 against the env; raises KeyError for unknown n."""
+    if n == 1:
+        return _run_verified(env, 1, alert)
+    if n == 2:
+        return _run_verified(env, 2, alert, transform=tamper_payload)
+    if n == 3:
+        return _run_verified(
+            env, 3, alert, transform=tamper_payload, honest_report=False
+        )
+    if n == 4:
+        return _run_verified(env, 4, alert, forge_at=1)
+    if n == 5:
+        return _run_log_tamper(env, alert)
+    raise KeyError(f"unknown scenario {n}")
