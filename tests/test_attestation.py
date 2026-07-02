@@ -65,3 +65,24 @@ def test_measurement_mismatch_is_refused() -> None:
 
     with pytest.raises(ValueError):
         svc.attest("client", measurement="tampered")
+
+
+def test_registered_golden_measurement_refuses_first_mover() -> None:
+    """A pre-registered golden value rejects a bad measurement on the FIRST attest."""
+    priv, _ = crypto.generate_keypair()
+    svc = AttestationService(priv, expected_measurements={"client": "golden"})
+
+    with pytest.raises(ValueError):
+        svc.attest("client", measurement="evil")  # first attest, still refused
+
+    token = svc.attest("client", measurement="golden")
+    assert AttestationService.verify(token, svc.public_key) is True
+
+
+def test_register_measurement_after_construction() -> None:
+    """register_measurement() pins the golden value just like the constructor."""
+    svc = _service()
+    svc.register_measurement("middle", "golden")
+
+    with pytest.raises(ValueError):
+        svc.attest("middle", measurement="not-golden")

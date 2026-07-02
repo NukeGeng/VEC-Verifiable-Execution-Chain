@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -56,13 +56,22 @@ class AttestationService:
     trusts its public key (distribute via Registry.register_public).
     """
 
-    def __init__(self, private_key: Ed25519PrivateKey) -> None:
+    def __init__(
+        self,
+        private_key: Ed25519PrivateKey,
+        expected_measurements: Optional[dict[str, str]] = None,
+    ) -> None:
         self._priv = private_key
-        # Expected code/runtime measurement per node (simulated TEE golden value).
-        # Demo policy is trust-on-first-use: the first attestation fixes the
-        # expected measurement for a node; a later mismatch means its runtime was
-        # swapped and attestation is refused.
-        self._expected: dict[str, str] = {}
+        # Golden code/runtime measurement per node (simulated TEE expected value,
+        # workflow §4 step 2). Nodes registered here — via this argument or
+        # register_measurement() — are STRICTLY checked from their very first
+        # attestation, so a first-mover attacker cannot define the golden value.
+        # Unregistered nodes fall back to trust-on-first-use (demo convenience).
+        self._expected: dict[str, str] = dict(expected_measurements or {})
+
+    def register_measurement(self, node_id: str, measurement: str) -> None:
+        """Register the golden measurement the node's runtime must report."""
+        self._expected[node_id] = measurement
 
     @property
     def public_key(self) -> Ed25519PublicKey:
