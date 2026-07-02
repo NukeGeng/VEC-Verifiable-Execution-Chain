@@ -22,11 +22,25 @@ from typing import Any
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
-# Fixed reason order so feature vectors are comparable across rows.
+# Fixed reason order so feature vectors are comparable across rows. Must cover
+# every code incident.ACTIONS knows, incl. LOG_TAMPER (operator compromise).
 REASONS = [
-    "NODE_TAMPER", "TAMPER_HOP", "FORGED", "REPLAY", "CHAIN_BROKEN", "BAD_SESSION",
+    "NODE_TAMPER", "TAMPER_HOP", "FORGED", "REPLAY", "CHAIN_BROKEN",
+    "BAD_SESSION", "LOG_TAMPER",
 ]
 SUB_BUCKET_SECONDS = 60.0
+
+
+def _culprit_nodes(culprit: Any) -> list[str]:
+    """
+    Node ids implicated by a culprit label. Hop culprits like "middle->backend"
+    implicate both end nodes (workflow §8.1: investigate both ends) — without
+    this split, one attacker's incidents would scatter across pseudo-nodes and
+    dilute below the flagging thresholds.
+    """
+    if not culprit:
+        return ["unknown"]
+    return [part for part in str(culprit).split("->") if part] or ["unknown"]
 
 
 # --------------------------------------------------------------------------- #
@@ -75,9 +89,9 @@ def build_features(
     """Group incidents per (node, time window) into feature rows."""
     buckets: dict[tuple[str, float], list[dict[str, Any]]] = {}
     for ev in events:
-        node = ev.get("culprit") or "unknown"
         window_start = math.floor(ev["time"] / window_seconds) * window_seconds
-        buckets.setdefault((node, window_start), []).append(ev)
+        for node in _culprit_nodes(ev.get("culprit")):
+            buckets.setdefault((node, window_start), []).append(ev)
 
     rows: list[FeatureRow] = []
     for (node, window_start), group in buckets.items():
@@ -197,7 +211,8 @@ def correlate_campaigns(
     """Group a culprit's incidents (gaps <= max_gap) into attack campaigns."""
     by_culprit: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
-        by_culprit.setdefault(ev.get("culprit") or "unknown", []).append(ev)
+        for node in _culprit_nodes(ev.get("culprit")):
+            by_culprit.setdefault(node, []).append(ev)
 
     campaigns: list[Campaign] = []
     for culprit, group in by_culprit.items():

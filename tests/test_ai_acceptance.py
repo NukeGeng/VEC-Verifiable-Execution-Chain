@@ -32,10 +32,14 @@ def test_analyze_is_read_only_on_the_log() -> None:
     """Reading + analysing incidents must not mutate the transparency log."""
     priv, _ = crypto.generate_keypair()
     log = TransparencyLog(priv)
-    log.append_record({"request_id": "r1", "reason": "NODE_TAMPER",
-                       "culprit": "middle", "time": 1.0})
-    log.append_record({"request_id": "r2", "reason": "FORGED",
-                       "culprit": "evil", "time": 2.0})
+    log.append_record({"type": "anomaly", "request_id": "r1",
+                       "reason": "NODE_TAMPER", "culprit": "middle", "time": 1.0})
+    log.append_record({"type": "anomaly", "request_id": "r2",
+                       "reason": "FORGED", "culprit": "evil", "time": 2.0})
+    # An envelope-like record that HAPPENS to carry a 'reason' key must NOT be
+    # ingested as a proven incident (explicit type tag, not duck-typing).
+    log.append_record({"request_id": "r3", "reason": "looks-like-one",
+                       "payload": {"x": 1}})
 
     before_len, before_root = len(log.tree), log.current_root()
     events = load_anomaly_events(log)
@@ -43,7 +47,7 @@ def test_analyze_is_read_only_on_the_log() -> None:
 
     assert len(log.tree) == before_len
     assert log.current_root() == before_root
-    assert len(events) == 2
+    assert len(events) == 2  # r3 (untyped) is excluded
 
 
 def test_vec_core_never_imports_vec_ai() -> None:

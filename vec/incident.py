@@ -53,8 +53,12 @@ class AnomalyEvent:
         }
 
     def to_record(self) -> dict[str, Any]:
-        """Serializable form appended to the transparency log."""
-        return {**self.core(), "signature": self.signature}
+        """
+        Serializable form appended to the transparency log. The explicit "type"
+        tag lets downstream log readers pick out anomaly events without
+        duck-typing on field names shared with other record kinds.
+        """
+        return {**self.core(), "signature": self.signature, "type": "anomaly"}
 
 
 def handle_failure(
