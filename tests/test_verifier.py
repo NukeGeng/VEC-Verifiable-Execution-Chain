@@ -163,6 +163,54 @@ def test_bad_session_expired_token():
     assert verdict.culprit == "session"
 
 
+def test_empty_chain_is_rejected():
+    """A stripped-out chain proves nothing and must not PASS."""
+    ids, reg, svc_pub, token = _bootstrap()
+
+    verdict = verify_chain(
+        "req-empty", [], set(), reg, token, svc_pub, ReplayGuard()
+    )
+    assert verdict.ok is False
+    assert verdict.reason == CHAIN_BROKEN
+
+
+def test_dropped_genesis_is_rejected():
+    """Removing the genesis link (the client's commitment) must not PASS."""
+    ids, reg, svc_pub, token = _bootstrap()
+    result = _build(ids, token)
+    result.links = result.links[1:]  # strip genesis: [middle, backend]
+
+    verdict = _verify(result, reg, svc_pub, token)
+    assert verdict.ok is False
+    assert verdict.reason == CHAIN_BROKEN
+    assert verdict.culprit == "middle"  # the non-genesis head
+
+
+def test_culprit_nodes_localize_exactly():
+    """culprit_nodes carries exact node ids (no substring parsing needed)."""
+    ids, reg, svc_pub, token = _bootstrap()
+
+    tampered = _build(ids, token, transform=TAMPER, honest_report=True)
+    v1 = _verify(tampered, reg, svc_pub, token)
+    assert v1.culprit_nodes == ["middle"]
+
+    lying = _build(ids, token, transform=TAMPER, honest_report=False)
+    v2 = _verify(lying, reg, svc_pub, token)
+    assert v2.culprit_nodes == ["middle", "backend"]  # both hop ends
+
+
+def test_shared_guard_accepts_distinct_requests():
+    """One long-lived ReplayGuard must not flag two DIFFERENT honest requests."""
+    ids, reg, svc_pub, token = _bootstrap()
+    guard = ReplayGuard()
+
+    first = _verify(_build(ids, token), reg, svc_pub, token, guard)
+    second = _verify(_build(ids, token), reg, svc_pub, token, guard)
+
+    assert first.ok is True
+    assert second.ok is True  # fresh request_id + nonces => not a replay
+
+
 def test_bad_session_wrong_binding():
     """Links referencing a different session than the token -> BAD_SESSION."""
     ids, reg, svc_pub, token = _bootstrap()

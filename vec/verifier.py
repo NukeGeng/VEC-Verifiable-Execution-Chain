@@ -26,6 +26,8 @@ CHAIN_BROKEN = "CHAIN_BROKEN"
 TAMPER_HOP = "TAMPER_HOP"
 NODE_TAMPER = "NODE_TAMPER"
 REPLAY = "REPLAY"
+# Raised by log auditing (workflow §8.1), not by the 6 chain checks below.
+LOG_TAMPER = "LOG_TAMPER"
 
 
 @dataclass
@@ -35,21 +37,32 @@ class Verdict:
     reason: Optional[str] = None         # one of the codes above, or None
     culprit: Optional[str] = None        # node_id or "nodeA->nodeB" hop
     evidence: list[dict[str, Any]] = field(default_factory=list)  # offending link core(s)
+    # Exact node_ids implicated — lets a UI highlight nodes without parsing the
+    # culprit label (hop culprits implicate both end nodes, workflow §8.1).
+    culprit_nodes: list[str] = field(default_factory=list)
 
 
 class ReplayGuard:
     """Persistent state for anti-replay (workflow §7.1)."""
 
     def __init__(self) -> None:
-        self._seen_counters: set[tuple[str, str, int]] = set()  # (node_id, session_id, counter)
+        # (request_id, node_id, session_id, counter)
+        self._seen_counters: set[tuple[str, str, str, int]] = set()
         self._seen_nonces: set[str] = set()
 
-    def check_and_record(self, link: Link) -> bool:
+    def check_and_record(self, link: Link, request_id: str = "") -> bool:
         """
-        Return False if (node_id, session_id, counter) OR nonce was already seen
-        (=> replay); otherwise record both and return True.
+        Return False if this link was already seen (=> replay); otherwise record
+        it and return True. Two independent signals:
+
+          * nonce reuse — the nonce is inside the signed core and unique per
+            link, so a replayed link necessarily repeats one;
+          * counter-tuple reuse — counters restart at 0 for every request, so
+            the tuple is scoped by request_id: one long-lived guard can serve
+            many requests without flagging honest traffic, while re-submitting
+            the same request replays both the request_id tuple and the nonces.
         """
-        counter_key = (link.node_id, link.session_id, link.counter)
+        counter_key = (request_id, link.node_id, link.session_id, link.counter)
         if counter_key in self._seen_counters or link.nonce in self._seen_nonces:
             return False
         self._seen_counters.add(counter_key)
@@ -105,15 +118,39 @@ def verify_chain(
             return Verdict(
                 request_id, ok=False, reason=FORGED,
                 culprit=link.node_id, evidence=[link.core()],
+                culprit_nodes=[link.node_id],
             )
 
-    # 3. CHAINING — prev_link_hash points at the actual previous link.
+    # 3. CHAINING — structure first, then hash pointers. An empty chain proves
+    #    nothing; a chain not anchored at a genesis link means the client's
+    #    commitment to the original payload was stripped; a counter gap means a
+    #    link was dropped even if the surviving pairs still point at each other.
+    if not chain:
+        return Verdict(
+            request_id, ok=False, reason=CHAIN_BROKEN,
+            culprit="chain", evidence=[],
+        )
+    genesis = chain[0]
+    if (
+        genesis.prev_link_hash is not None
+        or genesis.input_hash is not None
+        or genesis.counter != 0
+    ):
+        return Verdict(
+            request_id, ok=False, reason=CHAIN_BROKEN,
+            culprit=genesis.node_id, evidence=[genesis.core()],
+            culprit_nodes=[genesis.node_id],
+        )
     for i in range(1, len(chain)):
-        if chain[i].prev_link_hash != chain[i - 1].digest():
+        if (
+            chain[i].counter != chain[i - 1].counter + 1
+            or chain[i].prev_link_hash != chain[i - 1].digest()
+        ):
             hop = f"{chain[i - 1].node_id}->{chain[i].node_id}"
             return Verdict(
                 request_id, ok=False, reason=CHAIN_BROKEN,
                 culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
+                culprit_nodes=[chain[i - 1].node_id, chain[i].node_id],
             )
 
     # 4. CONTINUITY — what a node received equals what the previous node sent.
@@ -124,6 +161,7 @@ def verify_chain(
             return Verdict(
                 request_id, ok=False, reason=TAMPER_HOP,
                 culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
+                culprit_nodes=[chain[i - 1].node_id, chain[i].node_id],
             )
 
     # 5. POLICY — a pure forwarder must not change the payload.
@@ -133,14 +171,16 @@ def verify_chain(
             return Verdict(
                 request_id, ok=False, reason=NODE_TAMPER,
                 culprit=link.node_id, evidence=[link.core()],
+                culprit_nodes=[link.node_id],
             )
 
-    # 6. REPLAY — no (node, session, counter) or nonce may repeat.
+    # 6. REPLAY — no request-scoped counter tuple or nonce may repeat.
     for link in chain:
-        if not replay.check_and_record(link):
+        if not replay.check_and_record(link, request_id):
             return Verdict(
                 request_id, ok=False, reason=REPLAY,
                 culprit=link.node_id, evidence=[link.core()],
+                culprit_nodes=[link.node_id],
             )
 
     return Verdict(request_id, ok=True)
