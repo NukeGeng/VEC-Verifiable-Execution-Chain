@@ -11,6 +11,7 @@ class VerificationPolicy:
 
     expected_nodes: tuple[str, ...]
     forwarder_ids: frozenset[str] = field(default_factory=frozenset)
+    transformer_ids: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         if not self.expected_nodes:
@@ -19,7 +20,23 @@ class VerificationPolicy:
             raise ValueError("expected node ids must be non-empty strings")
         if len(set(self.expected_nodes)) != len(self.expected_nodes):
             raise ValueError("expected route must not contain duplicate nodes")
-        unknown_forwarders = self.forwarder_ids.difference(self.expected_nodes)
-        if unknown_forwarders:
-            names = ", ".join(sorted(unknown_forwarders))
-            raise ValueError(f"forwarders are not in expected route: {names}")
+        route_nodes = set(self.expected_nodes)
+        unknown_roles = (self.forwarder_ids | self.transformer_ids) - route_nodes
+        if unknown_roles:
+            names = ", ".join(sorted(unknown_roles))
+            raise ValueError(f"node roles are not in expected route: {names}")
+        overlap = self.forwarder_ids & self.transformer_ids
+        if overlap:
+            names = ", ".join(sorted(overlap))
+            raise ValueError(f"nodes have conflicting roles: {names}")
+        declared = self.forwarder_ids | self.transformer_ids
+        expected_roles = route_nodes - {self.expected_nodes[0]}
+        if declared != expected_roles:
+            missing = expected_roles - declared
+            extra = declared - expected_roles
+            details = []
+            if missing:
+                details.append(f"missing roles: {', '.join(sorted(missing))}")
+            if extra:
+                details.append(f"genesis cannot have a role: {', '.join(sorted(extra))}")
+            raise ValueError("; ".join(details))

@@ -31,6 +31,7 @@ TAMPER = lambda p: {**p, "amount": 999_999}  # noqa: E731
 POLICY = VerificationPolicy(
     expected_nodes=("client", "middle", "backend"),
     forwarder_ids=frozenset({"middle"}),
+    transformer_ids=frozenset({"backend"}),
 )
 
 

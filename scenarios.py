@@ -94,6 +94,7 @@ def bootstrap() -> Env:
     policy = VerificationPolicy(
         expected_nodes=NODE_NAMES,
         forwarder_ids=frozenset({"middle"}),
+        transformer_ids=frozenset({"backend"}),
     )
     return Env(
         ids=ids, reg=reg, svc=svc, token=token,

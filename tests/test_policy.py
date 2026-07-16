@@ -11,6 +11,7 @@ def test_valid_policy_is_immutable() -> None:
     policy = VerificationPolicy(
         expected_nodes=("client", "middle", "backend"),
         forwarder_ids=frozenset({"middle"}),
+        transformer_ids=frozenset({"backend"}),
     )
 
     assert policy.expected_nodes == ("client", "middle", "backend")
@@ -32,4 +33,21 @@ def test_forwarder_must_belong_to_route() -> None:
         VerificationPolicy(
             expected_nodes=("client", "backend"),
             forwarder_ids=frozenset({"middle"}),
+        )
+
+
+def test_every_non_genesis_node_requires_an_explicit_role() -> None:
+    with pytest.raises(ValueError, match="missing roles: backend"):
+        VerificationPolicy(
+            expected_nodes=("client", "middle", "backend"),
+            forwarder_ids=frozenset({"middle"}),
+        )
+
+
+def test_node_cannot_be_forwarder_and_transformer() -> None:
+    with pytest.raises(ValueError, match="conflicting roles"):
+        VerificationPolicy(
+            expected_nodes=("client", "middle"),
+            forwarder_ids=frozenset({"middle"}),
+            transformer_ids=frozenset({"middle"}),
         )

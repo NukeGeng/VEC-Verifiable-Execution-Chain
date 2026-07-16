@@ -144,16 +144,6 @@ def verify_chain(
             culprit=genesis.node_id, evidence=[genesis.core()],
             culprit_nodes=[genesis.node_id],
         )
-    actual_nodes = tuple(link.node_id for link in chain)
-    if actual_nodes != policy.expected_nodes:
-        return Verdict(
-            request_id, ok=False, reason=CHAIN_BROKEN,
-            culprit="route",
-            evidence=[{
-                "expected_nodes": list(policy.expected_nodes),
-                "actual_nodes": list(actual_nodes),
-            }],
-        )
     for i in range(1, len(chain)):
         if (
             chain[i].counter != chain[i - 1].counter + 1
@@ -165,6 +155,16 @@ def verify_chain(
                 culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
                 culprit_nodes=[chain[i - 1].node_id, chain[i].node_id],
             )
+    actual_nodes = tuple(link.node_id for link in chain)
+    if actual_nodes != policy.expected_nodes:
+        return Verdict(
+            request_id, ok=False, reason=CHAIN_BROKEN,
+            culprit="route",
+            evidence=[{
+                "expected_nodes": list(policy.expected_nodes),
+                "actual_nodes": list(actual_nodes),
+            }],
+        )
 
     # 4. CONTINUITY — what a node received equals what the previous node sent.
     #    Genesis (i=0) has input_hash=None, so continuity starts at i=1.

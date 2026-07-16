@@ -25,6 +25,7 @@ BACKGROUND_NODES = [f"proxy-{i}" for i in range(10)]
 POLICY = VerificationPolicy(
     expected_nodes=("client", "middle", "backend"),
     forwarder_ids=frozenset({"middle"}),
+    transformer_ids=frozenset({"backend"}),
 )
 
 
