@@ -93,3 +93,82 @@ def test_persistent_app_factory_reopens_the_same_log(tmp_path: Path) -> None:
         state = second_client.get("/api/log").get_json()
         assert state["size"] == 1
         assert state["matches_checkpoint"] is True
+
+
+def test_persistent_reset_rebuilds_one_fresh_epoch(tmp_path: Path) -> None:
+    database = str(tmp_path / "reset.sqlite3")
+    application = server.create_app({"DATABASE": database, "TESTING": True})
+    with application.test_client() as test_client:
+        assert test_client.post("/api/scenario/1").status_code == 200
+        reset = test_client.post("/api/reset")
+        assert reset.status_code == 200
+        assert reset.get_json()["size"] == 0
+        assert test_client.post("/api/scenario/1").status_code == 200
+        assert test_client.get("/api/log").get_json()["size"] == 1
+
+
+def test_stale_worker_heals_after_another_app_resets(tmp_path: Path) -> None:
+    database = str(tmp_path / "multi-worker-reset.sqlite3")
+    first = server.create_app({"DATABASE": database, "TESTING": True})
+    stale = server.create_app({"DATABASE": database, "TESTING": True})
+
+    with first.test_client() as first_client:
+        assert first_client.post("/api/reset").status_code == 200
+    with stale.test_client() as stale_client:
+        changed = stale_client.get("/api/log")
+        assert changed.status_code == 409
+        assert changed.get_json()["retryable"] is True
+        healed = stale_client.get("/api/log")
+        assert healed.status_code == 200
+        assert healed.get_json()["size"] == 0
+
+
+def test_exported_wsgi_app_uses_persistent_state() -> None:
+    assert server.app.extensions["vec_env"].store is not None
+
+
+def test_log_endpoint_uses_one_detached_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = bootstrap()
+    first = env.log.append_and_checkpoint({"request_id": "r1"})
+    original_snapshot = env.log.snapshot
+    calls = 0
+
+    def racing_snapshot():
+        nonlocal calls
+        calls += 1
+        view = original_snapshot()
+        env.log.append_and_checkpoint({"request_id": "r2"})
+        return view
+
+    monkeypatch.setattr(env.log, "snapshot", racing_snapshot)
+    application = server.create_app({"TESTING": True}, env=env)
+    with application.test_client() as test_client:
+        data = test_client.get("/api/log").get_json()
+
+    assert calls == 1
+    assert data["size"] == 1
+    assert len(data["leaves"]) == 1
+    assert data["root"] == first.checkpoint.root
+    assert len(env.log) == 2
+
+
+def test_consistency_endpoint_never_re_reads_live_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = bootstrap()
+    env.log.append_and_checkpoint({"request_id": "r1"})
+    env.log.append_and_checkpoint({"request_id": "r2"})
+
+    def fail(*args, **kwargs):
+        raise AssertionError("route re-read the live log after snapshot")
+
+    monkeypatch.setattr(env.log, "checkpoint_at_size", fail)
+    monkeypatch.setattr(env.log, "consistency_proof", fail)
+    application = server.create_app({"TESTING": True}, env=env)
+    with application.test_client() as test_client:
+        response = test_client.get("/api/log/consistency/1/2")
+
+    assert response.status_code == 200
+    assert response.get_json()["valid"] is True

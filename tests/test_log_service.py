@@ -154,3 +154,25 @@ def test_records_and_history_are_returned_as_immutable_snapshots() -> None:
     assert log.get_record(0) == {"nested": {"value": 1}}
     assert history == (checkpoint,)
     assert not hasattr(log, "tree")
+
+
+def test_snapshot_is_detached_from_later_appends_and_mutation() -> None:
+    log = _log()
+    first = {"nested": {"value": 1}}
+    first_receipt = log.append_and_checkpoint(first)
+    snapshot = log.snapshot()
+
+    log.append_and_checkpoint({"request_id": "r2"})
+    returned = snapshot.get_record(0)
+    returned["nested"]["value"] = 999
+
+    assert snapshot.tree_size == 1
+    assert snapshot.root == first_receipt.checkpoint.root
+    assert snapshot.latest_checkpoint == first_receipt.checkpoint
+    assert snapshot.get_record(0) == {"nested": {"value": 1}}
+    assert MerkleLog.verify_inclusion(
+        first,
+        snapshot.inclusion_proof(0, 1),
+        snapshot.root,
+    )
+    assert log.snapshot().tree_size == 2

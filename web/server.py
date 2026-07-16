@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from dataclasses import asdict
 from typing import Any
 
@@ -17,8 +18,9 @@ import scenarios  # noqa: E402
 from scenarios import Env  # noqa: E402
 from vec import crypto  # noqa: E402
 from vec.chain import Link  # noqa: E402
-from vec.log_service import Checkpoint, TransparencyLog  # noqa: E402
+from vec.log_service import Checkpoint, LogSnapshot, TransparencyLog  # noqa: E402
 from vec.merkle import MerkleLog  # noqa: E402
+from vec.storage import StaleStateEpochError  # noqa: E402
 from vec.verifier import Verdict  # noqa: E402
 from vec_ai.pipeline import AnalysisResult, analyze, load_anomaly_events  # noqa: E402
 from vec_ai.synth import generate_stream  # noqa: E402
@@ -52,16 +54,28 @@ def _checkpoint_record(checkpoint: Checkpoint) -> dict[str, Any]:
     return checkpoint.to_record()
 
 
-def _log_state(env: Env) -> dict[str, Any]:
+def _log_state(view: LogSnapshot) -> dict[str, Any]:
     """Return current state and the latest externally verifiable checkpoint."""
-    current = env.log.current_root()
-    checkpoint = env.log.latest_checkpoint
+    current = view.root
+    checkpoint = view.latest_checkpoint
     published = checkpoint.root if checkpoint else None
+    prefix_matches = (
+        checkpoint is None
+        or (
+            checkpoint.tree_size <= view.tree_size
+            and view.root_at(checkpoint.tree_size) == checkpoint.root
+        )
+    )
     return {
         "root": current,
-        "size": len(env.log),
+        "size": view.tree_size,
         "published_root": published,
-        "matches_checkpoint": published is None or current == published,
+        "matches_checkpoint": prefix_matches,
+        "checkpoint_covers_current": (
+            checkpoint is not None
+            and checkpoint.tree_size == view.tree_size
+            and prefix_matches
+        ),
         "checkpoint": _checkpoint_record(checkpoint) if checkpoint else None,
     }
 
@@ -98,6 +112,23 @@ def create_app(
         )
     application.extensions["vec_env"] = env
     application.extensions["vec_ai_cache"] = {}
+    application.extensions["vec_epoch_lock"] = threading.RLock()
+
+    @application.errorhandler(StaleStateEpochError)
+    def stale_state_epoch(_: StaleStateEpochError) -> Any:
+        """Heal a worker left behind by a reset and ask the caller to retry."""
+        with current_app.extensions["vec_epoch_lock"]:
+            current = _env()
+            if current.store is not None:
+                replacement = scenarios.bootstrap_persistent(
+                    str(current.store.path)
+                )
+                current_app.extensions["vec_env"] = replacement
+                current_app.extensions["vec_ai_cache"].clear()
+        return jsonify({
+            "error": "state epoch changed; retry the request",
+            "retryable": True,
+        }), 409
 
     @application.get("/")
     def index() -> Any:
@@ -107,8 +138,10 @@ def create_app(
     def api_scenario(n: int) -> Any:
         if n not in scenarios.SCENARIO_TITLES:
             return jsonify({"error": "scenario must be 1..5"}), 404
-        current = _env()
-        outcome = scenarios.run_scenario(current, n)
+        with current_app.extensions["vec_epoch_lock"]:
+            current = _env()
+            outcome = scenarios.run_scenario(current, n)
+            view = current.log.snapshot()
         return jsonify({
             "scenario": n,
             "title": outcome.title,
@@ -116,16 +149,17 @@ def create_app(
             "delivered": outcome.delivered,
             "chain": [_link_record(current, link) for link in outcome.links],
             "verdict": _verdict_dict(outcome.verdict),
-            "log": _log_state(current),
+            "log": _log_state(view),
             "log_demo": outcome.log_demo,
             "anomaly": outcome.anomaly.to_record() if outcome.anomaly else None,
         })
 
     @application.get("/api/log")
     def api_log() -> Any:
-        current = _env()
+        with current_app.extensions["vec_epoch_lock"]:
+            view = _env().log.snapshot()
         leaves = []
-        for index, record in enumerate(current.log.iter_records()):
+        for index, record in enumerate(view.iter_records()):
             is_dict = isinstance(record, dict)
             leaves.append({
                 "index": index,
@@ -133,44 +167,51 @@ def create_app(
                 "reason": record.get("reason") if is_dict else None,
                 "time": record.get("time") if is_dict else None,
             })
-        return jsonify({**_log_state(current), "leaves": leaves})
+        return jsonify({**_log_state(view), "leaves": leaves})
 
     @application.get("/api/log/proof/<int:index>")
     def api_log_proof(index: int) -> Any:
-        current = _env()
-        if not 0 <= index < len(current.log):
+        with current_app.extensions["vec_epoch_lock"]:
+            view = _env().log.snapshot()
+        if not 0 <= index < view.tree_size:
             return jsonify({"error": "index out of range"}), 404
-        checkpoint = current.log.latest_checkpoint
+        checkpoint = view.latest_checkpoint
         if checkpoint is None:
             return jsonify({"error": "no published checkpoint yet"}), 409
-        record = current.log.get_record(index)
-        proof = current.log.inclusion_proof(index, checkpoint.tree_size)
+        if index >= checkpoint.tree_size:
+            return jsonify({"error": "record is not checkpointed yet"}), 409
+        record = view.get_record(index)
+        proof = view.inclusion_proof(index, checkpoint.tree_size)
         return jsonify({
             "index": index,
             "record": record,
             "proof": proof.to_record(),
             "checkpoint": _checkpoint_record(checkpoint),
             "root": checkpoint.root,
-            "current_root": current.log.current_root(),
+            "current_root": view.root,
             "valid": MerkleLog.verify_inclusion(record, proof, checkpoint.root),
         })
 
     @application.get("/api/log/consistency/<int:old_size>/<int:new_size>")
     def api_log_consistency(old_size: int, new_size: int) -> Any:
-        current = _env()
         if old_size > new_size:
             return jsonify({"error": "old size must not exceed new size"}), 400
-        old = current.log.checkpoint_at_size(old_size)
-        new = current.log.checkpoint_at_size(new_size)
+        with current_app.extensions["vec_epoch_lock"]:
+            current = _env()
+            view = current.log.snapshot()
+            log_pub = current.log.public_key
+            log_id = current.log.log_id
+        old = view.checkpoint_at_size(old_size)
+        new = view.checkpoint_at_size(new_size)
         if old is None or new is None:
             return jsonify({"error": "checkpoint size not found"}), 404
-        proof = current.log.consistency_proof(old_size, new_size)
+        proof = view.consistency_proof(old_size, new_size)
         valid = TransparencyLog.verify_checkpoint_transition(
             old,
             new,
             proof,
-            current.log.public_key,
-            expected_log_id=current.log.log_id,
+            log_pub,
+            expected_log_id=log_id,
         )
         return jsonify({
             "old_checkpoint": _checkpoint_record(old),
@@ -181,15 +222,16 @@ def create_app(
 
     @application.get("/api/ai/analyze")
     def api_ai_analyze() -> Any:
-        current = _env()
-        events = load_anomaly_events(current.log)
+        with current_app.extensions["vec_epoch_lock"]:
+            view = _env().log.snapshot()
+        events = load_anomaly_events(view)
         if len(events) >= _AI_MIN_LIVE_EVENTS:
             source = "live-log"
         else:
             source, events = "synthetic-demo", generate_stream()
 
         cache = current_app.extensions["vec_ai_cache"]
-        cache_key = (source, current.log.current_root(), len(events))
+        cache_key = (source, view.root, len(events))
         if cache_key not in cache:
             result: AnalysisResult = analyze(events)
             cache[cache_key] = {
@@ -211,30 +253,28 @@ def create_app(
             or current_app.config.get("DEMO_RESET_ENABLED")
         ):
             return jsonify({"error": "reset is disabled"}), 404
-        current = _env()
-        if current.store is not None:
-            path = str(current.store.path)
-            current.store.reset_all()
-            replacement = scenarios.bootstrap_persistent(path)
-        else:
-            replacement = scenarios.bootstrap()
-        current_app.extensions["vec_env"] = replacement
-        current_app.extensions["vec_ai_cache"].clear()
-        return jsonify({"ok": True, **_log_state(replacement)})
+        with current_app.extensions["vec_epoch_lock"]:
+            current = _env()
+            if current.store is not None:
+                path = str(current.store.path)
+                current.store.reset_all()
+                replacement = scenarios.bootstrap_persistent(path)
+            else:
+                replacement = scenarios.bootstrap()
+            current_app.extensions["vec_env"] = replacement
+            current_app.extensions["vec_ai_cache"].clear()
+            view = replacement.log.snapshot()
+        return jsonify({"ok": True, **_log_state(view)})
 
     return application
 
 
-# Import-compatible ephemeral app. Production/demo startup below creates the
-# persistent app explicitly and does not rely on module-global security state.
-app = create_app()
+DEFAULT_DATABASE = os.path.join(PROJECT_ROOT, ".vec", "vec.sqlite3")
+app = create_app({
+    "DATABASE": os.environ.get("VEC_DB_PATH") or DEFAULT_DATABASE,
+})
 
 
 if __name__ == "__main__":
-    default_database = os.path.join(PROJECT_ROOT, ".vec", "vec.sqlite3")
-    database = os.environ.get("VEC_DB_PATH", default_database)
-    demo_app = create_app({
-        "DATABASE": database,
-        "DEMO_RESET_ENABLED": True,
-    })
-    demo_app.run(host="127.0.0.1", port=5000, debug=False)
+    app.config["DEMO_RESET_ENABLED"] = True
+    app.run(host="127.0.0.1", port=5000, debug=False)

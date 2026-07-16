@@ -19,8 +19,9 @@ Environment invariants kept here so both surfaces inherit them:
 
 from __future__ import annotations
 
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from vec import crypto
@@ -30,7 +31,12 @@ from vec.attestation import (
     AttestedSession,
 )
 from vec.chain import ChainResult, Envelope, Identity, Link, Node, build_chain
-from vec.incident import AnomalyEvent, handle_failure
+from vec.incident import (
+    AnomalyEvent,
+    build_anomaly_event,
+    emit_alert,
+    handle_failure,
+)
 from vec.log_service import Checkpoint, TransparencyLog
 from vec.merkle import MerkleLog
 from vec.policy import VerificationPolicy
@@ -42,6 +48,7 @@ from vec.storage import (
     StorageIntegrityError,
 )
 from vec.verifier import (
+    BAD_SESSION,
     LOG_TAMPER,
     ReplayGuard,
     ReplayProtection,
@@ -52,6 +59,7 @@ from vec.verifier import (
 MEASUREMENT = "sha256:golden-runtime-v1"
 PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
 NODE_NAMES = ("client", "middle", "backend")
+_SESSION_CHALLENGE_PREFIX = "vec-session-v1"
 
 SCENARIO_TITLES = {
     1: "Đường trung thực (honest path)",
@@ -85,6 +93,20 @@ class Env:
     policy: VerificationPolicy
     store: Optional[SQLiteStateStore] = None
     checkpoint: Optional[Checkpoint] = None  # latest published checkpoint
+    _attestation_lock: threading.RLock = field(
+        default_factory=threading.RLock,
+        init=False,
+        repr=False,
+    )
+    _attested_sessions: dict[str, AttestedSession] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
+
+    def __post_init__(self) -> None:
+        session_id = self.attested_session.bundle.session_id
+        self._attested_sessions[session_id] = self.attested_session
 
     @property
     def svc_pub(self) -> Any:
@@ -94,8 +116,21 @@ class Env:
 def _issue_attested_session(
     svc: AttestationService,
     ids: dict[str, Identity],
+    current: AttestedSession | None = None,
 ) -> AttestedSession:
-    challenge = crypto.new_nonce()
+    if current is None:
+        sequence = 1
+        previous_session_id = None
+    else:
+        current_sequence, _ = _session_lineage(current)
+        sequence = current_sequence + 1 if current_sequence else 1
+        previous_session_id = current.bundle.session_id
+    challenge = ":".join((
+        _SESSION_CHALLENGE_PREFIX,
+        str(sequence),
+        previous_session_id or "-",
+        crypto.new_nonce(),
+    ))
     bundle = svc.attest_bundle(
         tuple(
             AttestationClaim(name, MEASUREMENT, ids[name].public_key)
@@ -104,6 +139,34 @@ def _issue_attested_session(
         challenge=challenge,
     )
     return AttestedSession(challenge, bundle)
+
+
+def _session_lineage(
+    attested: AttestedSession,
+) -> tuple[int, str | None]:
+    """Read signed sequence/previous-session data encoded in the challenge."""
+    challenge = attested.expected_challenge
+    if not challenge.startswith(f"{_SESSION_CHALLENGE_PREFIX}:"):
+        # Compatibility root for a database created before signed lineage.
+        return 0, None
+    parts = challenge.split(":")
+    if len(parts) != 4:
+        raise StorageIntegrityError("invalid signed session lineage challenge")
+    _, raw_sequence, raw_previous, nonce = parts
+    try:
+        sequence = int(raw_sequence)
+        bytes.fromhex(nonce)
+        if raw_previous != "-":
+            bytes.fromhex(raw_previous)
+    except ValueError as exc:
+        raise StorageIntegrityError("invalid signed session lineage fields") from exc
+    if (
+        sequence < 1
+        or len(nonce) != 32
+        or (raw_previous != "-" and len(raw_previous) != 32)
+    ):
+        raise StorageIntegrityError("invalid signed session lineage fields")
+    return sequence, None if raw_previous == "-" else raw_previous
 
 
 def _attested_session_valid(
@@ -119,6 +182,11 @@ def _attested_session_valid(
         attested.expected_challenge != bundle.challenge
         or len(tokens) != len(bundle.tokens)
         or set(tokens) != set(NODE_NAMES)
+        or any(
+            token.issued_at != bundle.tokens[0].issued_at
+            or token.valid_until != bundle.tokens[0].valid_until
+            for token in bundle.tokens
+        )
     ):
         return False
     return all(
@@ -129,6 +197,127 @@ def _attested_session_valid(
         and AttestationService.verify_token(token, svc.public_key, now=now)
         for name, token in tokens.items()
     )
+
+
+def _parse_persisted_session(
+    record: dict[str, Any],
+    svc: AttestationService,
+    ids: dict[str, Identity],
+) -> AttestedSession:
+    """Parse and authenticate persisted contents at their signed issue time."""
+    try:
+        persisted = AttestedSession.from_record(record)
+        issued_at = min(
+            (token.issued_at for token in persisted.bundle.tokens),
+            default=0.0,
+        )
+        valid = _attested_session_valid(
+            persisted,
+            svc,
+            ids,
+            now=issued_at,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StorageIntegrityError(
+            "invalid persisted attestation session fields"
+        ) from exc
+    if not valid:
+        raise StorageIntegrityError(
+            "persisted attestation session failed verification"
+        )
+    return persisted
+
+
+def _load_verified_active_session(
+    store: SQLiteStateStore,
+    svc: AttestationService,
+    ids: dict[str, Identity],
+) -> AttestedSession:
+    """Authenticate the active pointer and reject selective history rollback."""
+    active_record, history_records = store.load_attestation_state()
+    if active_record is None:
+        raise StorageIntegrityError("active attestation session is missing")
+    active = _parse_persisted_session(active_record, svc, ids)
+    history = [
+        _parse_persisted_session(record, svc, ids)
+        for record in history_records
+    ]
+    matching = [
+        session
+        for session in history
+        if session.bundle.session_id == active.bundle.session_id
+    ]
+    if matching != [active]:
+        raise StorageIntegrityError(
+            "active attestation session does not match immutable history"
+        )
+
+    legacy: list[AttestedSession] = []
+    by_sequence: dict[int, AttestedSession] = {}
+    for session in history:
+        sequence, _ = _session_lineage(session)
+        if sequence == 0:
+            legacy.append(session)
+        elif sequence in by_sequence:
+            raise StorageIntegrityError("duplicate signed session sequence")
+        else:
+            by_sequence[sequence] = session
+    if len(legacy) > 1:
+        raise StorageIntegrityError(
+            "multiple legacy sessions have no signed ordering"
+        )
+    if by_sequence:
+        maximum = max(by_sequence)
+        if set(by_sequence) != set(range(1, maximum + 1)):
+            raise StorageIntegrityError("signed session sequence has a gap")
+        for sequence in range(1, maximum + 1):
+            _, previous_id = _session_lineage(by_sequence[sequence])
+            if sequence == 1:
+                expected_previous = (
+                    legacy[0].bundle.session_id if legacy else None
+                )
+            else:
+                expected_previous = by_sequence[sequence - 1].bundle.session_id
+            if previous_id != expected_previous:
+                raise StorageIntegrityError("signed session lineage is broken")
+        newest = by_sequence[maximum]
+    elif legacy:
+        newest = legacy[0]
+    else:
+        raise StorageIntegrityError("attestation session history is empty")
+    if active.bundle.session_id != newest.bundle.session_id:
+        raise StorageIntegrityError(
+            "active attestation session pointer was rolled back"
+        )
+    return active
+
+
+def _rotate_persistent_session(
+    store: SQLiteStateStore,
+    svc: AttestationService,
+    ids: dict[str, Identity],
+    current: AttestedSession,
+) -> AttestedSession:
+    """Rotate with CAS, retrying if the winning session is already unusable."""
+    candidate = _issue_attested_session(svc, ids, current)
+    expected_id = current.bundle.session_id
+    for _ in range(4):
+        store.compare_and_swap_active_session(
+            expected_id,
+            candidate.to_record(),
+        )
+        active = _load_verified_active_session(store, svc, ids)
+        active_valid = _attested_session_valid(
+            active,
+            svc,
+            ids,
+            now=time.time(),
+        )
+        if active_valid:
+            return active
+        expected_id = active.bundle.session_id
+        candidate = _issue_attested_session(svc, ids, active)
+    raise RuntimeError("attestation rotation did not converge")
 
 
 def _bootstrap(store: SQLiteStateStore | None = None) -> Env:
@@ -163,35 +352,23 @@ def _bootstrap(store: SQLiteStateStore | None = None) -> Env:
     else:
         session_record = store.load_active_session()
         if session_record is None:
-            attested_session = _issue_attested_session(svc, ids)
-            store.save_active_session(attested_session.to_record())
+            candidate = _issue_attested_session(svc, ids)
+            store.compare_and_swap_active_session(
+                None,
+                candidate.to_record(),
+            )
+            attested_session = _load_verified_active_session(store, svc, ids)
         else:
-            try:
-                persisted = AttestedSession.from_record(session_record)
-                # Verify signed contents at issuance even when normal expiry
-                # requires a fresh ceremony; corruption must not be hidden by
-                # auto-refresh.
-                issued_at = min(
-                    (token.issued_at for token in persisted.bundle.tokens),
-                    default=0.0,
-                )
-                persisted_valid = _attested_session_valid(
-                    persisted,
+            persisted = _parse_persisted_session(session_record, svc, ids)
+            store.save_attested_session(persisted.to_record())
+            persisted = _load_verified_active_session(store, svc, ids)
+            if time.time() >= persisted.bundle.valid_until - 60.0:
+                persisted = _rotate_persistent_session(
+                    store,
                     svc,
                     ids,
-                    now=issued_at,
+                    persisted,
                 )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise StorageIntegrityError(
-                    "invalid persisted attestation session fields"
-                ) from exc
-            if not persisted_valid:
-                raise StorageIntegrityError(
-                    "persisted attestation session failed verification"
-                )
-            if time.time() >= persisted.bundle.valid_until - 60.0:
-                persisted = _issue_attested_session(svc, ids)
-                store.save_active_session(persisted.to_record())
             attested_session = persisted
         log = SQLiteTransparencyLog(store, log_priv)
         guard = SQLiteReplayGuard(store)
@@ -225,23 +402,49 @@ def fresh_attestation(
     margin_seconds: float = 60.0,
 ) -> AttestedSession:
     """Atomically replace the all-node bundle when it nears expiry."""
-    current = env.attested_session
-    if time.time() < current.bundle.valid_until - margin_seconds:
-        return current
+    with env._attestation_lock:
+        current = env.attested_session
+        if time.time() < current.bundle.valid_until - margin_seconds:
+            return current
 
-    challenge = crypto.new_nonce()
-    bundle = env.svc.attest_bundle(
-        tuple(
-            AttestationClaim(name, MEASUREMENT, env.ids[name].public_key)
-            for name in NODE_NAMES
-        ),
-        challenge=challenge,
-    )
-    refreshed = AttestedSession(challenge, bundle)
-    if env.store is not None:
-        env.store.save_active_session(refreshed.to_record())
-    env.attested_session = refreshed
-    return refreshed
+        if env.store is None:
+            refreshed = _issue_attested_session(env.svc, env.ids, current)
+        else:
+            refreshed = _rotate_persistent_session(
+                env.store,
+                env.svc,
+                env.ids,
+                current,
+            )
+        env.attested_session = refreshed
+        env._attested_sessions[refreshed.bundle.session_id] = refreshed
+        return refreshed
+
+
+def _resolve_attested_session(
+    env: Env,
+    session_id: str,
+) -> AttestedSession | None:
+    """Resolve only verifier-owned session state matching this request."""
+    if not session_id:
+        return None
+    with env._attestation_lock:
+        cached = env._attested_sessions.get(session_id)
+        if cached is not None:
+            return cached
+    if env.store is None:
+        return None
+
+    record = env.store.load_attested_session(session_id)
+    if record is None:
+        return None
+    loaded = _parse_persisted_session(record, env.svc, env.ids)
+    if loaded.bundle.session_id != session_id:
+        raise StorageIntegrityError(
+            "persisted session history is indexed under the wrong id"
+        )
+    with env._attestation_lock:
+        return env._attested_sessions.setdefault(session_id, loaded)
 
 
 def make_chain(
@@ -281,9 +484,25 @@ def forge_link(orig: Link, signer: Identity) -> Link:
     return bad
 
 
-def verify(env: Env, result: ChainResult) -> Verdict:
+def verify(
+    env: Env,
+    result: ChainResult,
+    *,
+    replay: ReplayProtection | None = None,
+) -> Verdict:
     """Audit a chain with the env's persistent replay guard."""
-    attested = env.attested_session
+    attested = _resolve_attested_session(env, result.session_id)
+    if attested is None:
+        return Verdict(
+            result.request_id,
+            ok=False,
+            reason=BAD_SESSION,
+            culprit="session",
+            evidence=[{
+                "attestation_error": "unknown request session",
+                "session_id": result.session_id,
+            }],
+        )
     return verify_chain(
         result.request_id,
         result.links,
@@ -292,7 +511,7 @@ def verify(env: Env, result: ChainResult) -> Verdict:
         bundle=attested.bundle,
         service_pub=env.svc_pub,
         expected_challenge=attested.expected_challenge,
-        replay=env.guard,
+        replay=env.guard if replay is None else replay,
     )
 
 
@@ -303,14 +522,14 @@ def publish_checkpoint(env: Env) -> Checkpoint:
 
 
 def log_envelope(env: Env, result: ChainResult) -> int:
-    """Append a completed request envelope, then publish a checkpoint."""
+    """Append a completed request envelope and its checkpoint atomically."""
     record = Envelope(
         result.request_id, result.session_id, result.delivered_payload,
         result.links,
     ).to_record()
-    index, _ = env.log.append_record(record)
-    publish_checkpoint(env)
-    return index
+    receipt = env.log.append_and_checkpoint(record)
+    env.checkpoint = receipt.checkpoint
+    return receipt.index
 
 
 def record_incident(
@@ -318,7 +537,7 @@ def record_incident(
 ) -> AnomalyEvent:
     """Signed AnomalyEvent into the shared log + fresh checkpoint over it."""
     event = handle_failure(verdict, env.verifier_priv, env.log, alert=alert)
-    publish_checkpoint(env)
+    env.checkpoint = env.log.latest_checkpoint
     return event
 
 
@@ -352,13 +571,45 @@ def _run_verified(
         result.links[forge_at] = forge_link(
             result.links[forge_at], Identity.create("evil")
         )
-    verdict = verify(env, result)
 
-    anomaly: Optional[AnomalyEvent] = None
-    if verdict.ok:
-        log_envelope(env, result)
+    anomaly: Optional[AnomalyEvent]
+    if env.store is not None:
+        if not isinstance(env.guard, SQLiteReplayGuard) or not isinstance(
+            env.log,
+            SQLiteTransparencyLog,
+        ):
+            raise TypeError("persistent env requires SQLite guard and log")
+        with env.store.transaction(write=True) as connection:
+            verdict = verify(
+                env,
+                result,
+                replay=env.guard.bind(connection),
+            )
+            if verdict.ok:
+                anomaly = None
+                record = Envelope(
+                    result.request_id,
+                    result.session_id,
+                    result.delivered_payload,
+                    result.links,
+                ).to_record()
+            else:
+                anomaly = build_anomaly_event(verdict, env.verifier_priv)
+                record = anomaly.to_record()
+            receipt = env.log.append_and_checkpoint(
+                record,
+                connection=connection,
+            )
+        env.checkpoint = receipt.checkpoint
+        if anomaly is not None and alert is not None:
+            emit_alert(anomaly, alert)
     else:
-        anomaly = record_incident(env, verdict, alert)
+        verdict = verify(env, result)
+        if verdict.ok:
+            anomaly = None
+            log_envelope(env, result)
+        else:
+            anomaly = record_incident(env, verdict, alert)
 
     return ScenarioOutcome(
         scenario=n, title=SCENARIO_TITLES[n],

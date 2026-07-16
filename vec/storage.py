@@ -17,6 +17,7 @@ from .chain import Link
 from .log_service import (
     Checkpoint,
     LogReceipt,
+    LogSnapshot,
     TransparencyLog,
     sign_checkpoint,
 )
@@ -25,6 +26,10 @@ from .merkle import ConsistencyProof, InclusionProof, MerkleLog
 
 class StorageIntegrityError(RuntimeError):
     """Raised when persisted signed state fails closed integrity checks."""
+
+
+class StaleStateEpochError(RuntimeError):
+    """Raised when an environment tries to use state after a demo reset."""
 
 
 def _blob(value: object, label: str) -> bytes:
@@ -40,7 +45,7 @@ class SQLiteStateStore:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path).expanduser().resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._initialize()
+        self.generation = self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -51,14 +56,28 @@ class SQLiteStateStore:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
         return connection
 
-    def _initialize(self) -> None:
+    def _initialize(self) -> int:
         connection = self._connect()
         try:
+            for attempt in range(20):
+                try:
+                    connection.execute("PRAGMA journal_mode = WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == 19:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS state_meta (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    generation INTEGER NOT NULL CHECK(generation >= 1)
+                );
+                INSERT OR IGNORE INTO state_meta(singleton, generation)
+                VALUES (1, 1);
+
                 CREATE TABLE IF NOT EXISTS key_material (
                     name TEXT PRIMARY KEY,
                     private_raw BLOB NOT NULL,
@@ -97,9 +116,21 @@ class SQLiteStateStore:
                     updated_at REAL NOT NULL
                 );
 
-                PRAGMA user_version = 1;
+                CREATE TABLE IF NOT EXISTS attestation_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    session_json BLOB NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                PRAGMA user_version = 2;
                 """
             )
+            row = connection.execute(
+                "SELECT generation FROM state_meta WHERE singleton = 1"
+            ).fetchone()
+            if row is None or type(row["generation"]) is not int:
+                raise StorageIntegrityError("invalid state generation")
+            generation = row["generation"]
         finally:
             connection.close()
         try:
@@ -108,6 +139,7 @@ class SQLiteStateStore:
         except OSError:
             # Permission modes are best-effort on non-POSIX filesystems.
             pass
+        return generation
 
     @contextmanager
     def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -115,6 +147,13 @@ class SQLiteStateStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            row = connection.execute(
+                "SELECT generation FROM state_meta WHERE singleton = 1"
+            ).fetchone()
+            if row is None or row["generation"] != self.generation:
+                raise StaleStateEpochError(
+                    "state belongs to an older reset epoch; rebuild the environment"
+                )
             yield connection
             connection.commit()
         except Exception:
@@ -147,27 +186,68 @@ class SQLiteStateStore:
             except ValueError as exc:
                 raise StorageIntegrityError(f"invalid persisted key {name!r}") from exc
 
-    def load_active_session(self) -> dict[str, Any] | None:
-        """Load a fresh copy of the active attestation-session record."""
-        with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT session_json FROM active_session WHERE singleton = 1"
-            ).fetchone()
-        if row is None:
-            return None
-        encoded = _blob(row["session_json"], "attestation session")
+    @staticmethod
+    def _decode_session(value: object, label: str) -> dict[str, Any]:
+        encoded = _blob(value, label)
         try:
             record = json.loads(encoded.decode("utf-8"))
             if crypto.canonical(record) != encoded or not isinstance(record, dict):
                 raise ValueError("session is not canonical")
             return record
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            raise StorageIntegrityError("invalid persisted attestation session") from exc
+            raise StorageIntegrityError(f"invalid persisted {label}") from exc
 
-    def save_active_session(self, record: dict[str, Any]) -> None:
-        """Atomically replace the active signed attestation session."""
+    @staticmethod
+    def _session_id(record: dict[str, Any]) -> str:
+        try:
+            session_id = record["bundle"]["session_id"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("attestation session lacks a bundle session id") from exc
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("attestation session id must be a non-empty string")
+        return session_id
+
+    @classmethod
+    def _active_session(
+        cls,
+        connection: sqlite3.Connection,
+    ) -> dict[str, Any] | None:
+        row = connection.execute(
+            "SELECT session_json FROM active_session WHERE singleton = 1"
+        ).fetchone()
+        return (
+            None
+            if row is None
+            else cls._decode_session(row["session_json"], "attestation session")
+        )
+
+    @classmethod
+    def _store_session(
+        cls,
+        connection: sqlite3.Connection,
+        record: dict[str, Any],
+        *,
+        make_active: bool,
+    ) -> None:
         encoded = crypto.canonical(record)
-        with self.transaction(write=True) as connection:
+        session_id = cls._session_id(record)
+        existing = connection.execute(
+            "SELECT session_json FROM attestation_sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is not None:
+            stored = _blob(existing["session_json"], "attestation session history")
+            if stored != encoded:
+                raise StorageIntegrityError(
+                    "a persisted session id maps to different signed contents"
+                )
+        else:
+            connection.execute(
+                "INSERT INTO attestation_sessions("
+                "session_id, session_json, created_at) VALUES (?, ?, ?)",
+                (session_id, encoded, time.time()),
+            )
+        if make_active:
             connection.execute(
                 "INSERT INTO active_session(singleton, session_json, updated_at) "
                 "VALUES (1, ?, ?) "
@@ -177,6 +257,83 @@ class SQLiteStateStore:
                 (encoded, time.time()),
             )
 
+    def load_active_session(self) -> dict[str, Any] | None:
+        """Load a fresh copy of the active attestation-session record."""
+        with self.transaction() as connection:
+            return self._active_session(connection)
+
+    def load_attestation_state(
+        self,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Read the active pointer and complete history in one DB snapshot."""
+        with self.transaction() as connection:
+            active = self._active_session(connection)
+            rows = connection.execute(
+                "SELECT session_id, session_json FROM attestation_sessions "
+                "ORDER BY session_id"
+            ).fetchall()
+            history = []
+            for row in rows:
+                record = self._decode_session(
+                    row["session_json"],
+                    f"attestation session {row['session_id']!r}",
+                )
+                if self._session_id(record) != row["session_id"]:
+                    raise StorageIntegrityError(
+                        "session history row is indexed under the wrong id"
+                    )
+                history.append(record)
+            return active, history
+
+    def load_attested_session(self, session_id: str) -> dict[str, Any] | None:
+        """Load one trusted historical session by its signed session id."""
+        if not session_id:
+            return None
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT session_json FROM attestation_sessions "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._decode_session(
+            row["session_json"],
+            f"attestation session {session_id!r}",
+        )
+
+    def save_active_session(self, record: dict[str, Any]) -> None:
+        """Persist a signed session in history and make it active."""
+        with self.transaction(write=True) as connection:
+            self._store_session(
+                connection,
+                record,
+                make_active=True,
+            )
+
+    def save_attested_session(self, record: dict[str, Any]) -> None:
+        """Persist signed session history without changing the active session."""
+        with self.transaction(write=True) as connection:
+            self._store_session(connection, record, make_active=False)
+
+    def compare_and_swap_active_session(
+        self,
+        expected_session_id: str | None,
+        candidate: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Publish one rotation winner; concurrent workers adopt that winner."""
+        with self.transaction(write=True) as connection:
+            active = self._active_session(connection)
+            active_id = None if active is None else self._session_id(active)
+            if active_id != expected_session_id:
+                if active is None:
+                    raise StorageIntegrityError("active session disappeared during CAS")
+                return False, active
+            if active is not None:
+                self._store_session(connection, active, make_active=False)
+            self._store_session(connection, candidate, make_active=True)
+            return True, candidate
+
     def reset_all(self) -> None:
         """Delete the local demo trust epoch; callers must rebuild all services."""
         with self.transaction(write=True) as connection:
@@ -185,9 +342,14 @@ class SQLiteStateStore:
                 "log_records",
                 "checkpoints",
                 "active_session",
+                "attestation_sessions",
                 "key_material",
             ):
                 connection.execute(f"DELETE FROM {table}")
+            connection.execute(
+                "UPDATE state_meta SET generation = generation + 1 "
+                "WHERE singleton = 1"
+            )
 
     @staticmethod
     def _records(
@@ -247,47 +409,82 @@ class SQLiteReplayGuard:
         request_id: str,
         chain: list[Link],
     ) -> Link | None:
+        with self._store.transaction(write=True) as connection:
+            return self._check_and_record_chain(connection, request_id, chain)
+
+    def bind(self, connection: sqlite3.Connection) -> "BoundSQLiteReplayGuard":
+        """Bind claims to an application transaction that also writes evidence."""
+        return BoundSQLiteReplayGuard(self, connection)
+
+    @staticmethod
+    def _check_and_record_chain(
+        connection: sqlite3.Connection,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None:
         pending_counters: set[tuple[str, str, str, int]] = set()
         pending_nonces: set[str] = set()
-        with self._store.transaction(write=True) as connection:
-            for link in chain:
-                counter_key = (
+        for link in chain:
+            counter_key = (
+                request_id,
+                link.node_id,
+                link.session_id,
+                link.counter,
+            )
+            if counter_key in pending_counters or link.nonce in pending_nonces:
+                return link
+            conflict = connection.execute(
+                "SELECT 1 FROM replay_claims WHERE nonce = ? OR "
+                "(request_id = ? AND node_id = ? AND session_id = ? "
+                "AND counter = ?) LIMIT 1",
+                (link.nonce, *counter_key),
+            ).fetchone()
+            if conflict is not None:
+                return link
+            pending_counters.add(counter_key)
+            pending_nonces.add(link.nonce)
+
+        created_at = time.time()
+        connection.executemany(
+            "INSERT INTO replay_claims("
+            "nonce, request_id, node_id, session_id, counter, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    link.nonce,
                     request_id,
                     link.node_id,
                     link.session_id,
                     link.counter,
+                    created_at,
                 )
-                if counter_key in pending_counters or link.nonce in pending_nonces:
-                    return link
-                conflict = connection.execute(
-                    "SELECT 1 FROM replay_claims WHERE nonce = ? OR "
-                    "(request_id = ? AND node_id = ? AND session_id = ? "
-                    "AND counter = ?) LIMIT 1",
-                    (link.nonce, *counter_key),
-                ).fetchone()
-                if conflict is not None:
-                    return link
-                pending_counters.add(counter_key)
-                pending_nonces.add(link.nonce)
-
-            created_at = time.time()
-            connection.executemany(
-                "INSERT INTO replay_claims("
-                "nonce, request_id, node_id, session_id, counter, created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        link.nonce,
-                        request_id,
-                        link.node_id,
-                        link.session_id,
-                        link.counter,
-                        created_at,
-                    )
-                    for link in chain
-                ],
-            )
+                for link in chain
+            ],
+        )
         return None
+
+
+class BoundSQLiteReplayGuard:
+    """Replay guard whose claims commit with its caller's SQLite transaction."""
+
+    def __init__(
+        self,
+        guard: SQLiteReplayGuard,
+        connection: sqlite3.Connection,
+    ) -> None:
+        self._guard = guard
+        self._connection = connection
+
+    def check_and_record_chain(
+        self,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None:
+        return self._guard._check_and_record_chain(
+            self._connection,
+            request_id,
+            chain,
+        )
 
 
 class SQLiteTransparencyLog(TransparencyLog):
@@ -349,35 +546,49 @@ class SQLiteTransparencyLog(TransparencyLog):
     def public_key(self):
         return self._key.public_key()
 
-    def append_and_checkpoint(self, record: Any) -> LogReceipt:
+    def append_and_checkpoint(
+        self,
+        record: Any,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> LogReceipt:
         encoded = crypto.canonical(record)
-        with self._store.transaction(write=True) as connection:
-            tree, _ = self._load_state(connection)
-            index = tree.append_canonical(encoded)
-            checkpoint = sign_checkpoint(
-                self._key,
+        if connection is not None:
+            return self._append_encoded(connection, encoded)
+        with self._store.transaction(write=True) as owned_connection:
+            return self._append_encoded(owned_connection, encoded)
+
+    def _append_encoded(
+        self,
+        connection: sqlite3.Connection,
+        encoded: bytes,
+    ) -> LogReceipt:
+        tree, _ = self._load_state(connection)
+        index = tree.append_canonical(encoded)
+        checkpoint = sign_checkpoint(
+            self._key,
+            self._log_id,
+            len(tree),
+            tree.root(),
+        )
+        now = time.time()
+        connection.execute(
+            "INSERT INTO log_records(log_id, position, record_json, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (self._log_id, index, encoded, now),
+        )
+        connection.execute(
+            "INSERT INTO checkpoints("
+            "log_id, tree_size, checkpoint_json, created_at"
+            ") VALUES (?, ?, ?, ?)",
+            (
                 self._log_id,
-                len(tree),
-                tree.root(),
-            )
-            now = time.time()
-            connection.execute(
-                "INSERT INTO log_records(log_id, position, record_json, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (self._log_id, index, encoded, now),
-            )
-            connection.execute(
-                "INSERT INTO checkpoints("
-                "log_id, tree_size, checkpoint_json, created_at"
-                ") VALUES (?, ?, ?, ?)",
-                (
-                    self._log_id,
-                    checkpoint.tree_size,
-                    crypto.canonical(checkpoint.to_record()),
-                    now,
-                ),
-            )
-            proof = tree.inclusion_proof(index, checkpoint.tree_size)
+                checkpoint.tree_size,
+                crypto.canonical(checkpoint.to_record()),
+                now,
+            ),
+        )
+        proof = tree.inclusion_proof(index, checkpoint.tree_size)
         return LogReceipt(index=index, proof=proof, checkpoint=checkpoint)
 
     def append_record(self, record: Any) -> tuple[int, InclusionProof]:
@@ -426,6 +637,15 @@ class SQLiteTransparencyLog(TransparencyLog):
         with self._store.transaction() as connection:
             _, checkpoints = self._load_state(connection)
             return tuple(checkpoints)
+
+    def snapshot(self) -> LogSnapshot:
+        """Read records and checkpoints from one coherent SQLite snapshot."""
+        with self._store.transaction() as connection:
+            tree, checkpoints = self._load_state(connection)
+            return LogSnapshot(
+                tree.canonical_records(),
+                tuple(checkpoints),
+            )
 
     def get_record(self, index: int) -> Any:
         with self._store.transaction() as connection:

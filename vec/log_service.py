@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
@@ -75,6 +77,67 @@ class LogReceipt:
     checkpoint: Checkpoint
 
 
+@dataclass(frozen=True, slots=True)
+class LogSnapshot:
+    """Detached point-in-time log view safe from later concurrent appends."""
+
+    _records: tuple[bytes, ...]
+    _checkpoints: tuple[Checkpoint, ...]
+
+    def _tree(self) -> MerkleLog:
+        tree = MerkleLog()
+        for encoded in self._records:
+            tree.append_canonical(encoded)
+        return tree
+
+    @property
+    def tree_size(self) -> int:
+        return len(self._records)
+
+    @property
+    def root(self) -> str:
+        return self._tree().root()
+
+    @property
+    def latest_checkpoint(self) -> Checkpoint | None:
+        return self._checkpoints[-1] if self._checkpoints else None
+
+    def checkpoint_at_size(self, tree_size: int) -> Checkpoint | None:
+        return next(
+            (
+                checkpoint
+                for checkpoint in reversed(self._checkpoints)
+                if checkpoint.tree_size == tree_size
+            ),
+            None,
+        )
+
+    def checkpoint_history(self) -> tuple[Checkpoint, ...]:
+        return self._checkpoints
+
+    def get_record(self, index: int) -> Any:
+        return json.loads(self._records[index].decode("utf-8"))
+
+    def iter_records(self) -> Iterator[Any]:
+        records = tuple(
+            self.get_record(index) for index in range(self.tree_size)
+        )
+        return iter(records)
+
+    def root_at(self, tree_size: int) -> str:
+        return self._tree().root(tree_size)
+
+    def inclusion_proof(self, index: int, tree_size: int) -> InclusionProof:
+        return self._tree().inclusion_proof(index, tree_size)
+
+    def consistency_proof(
+        self,
+        old_size: int,
+        new_size: int,
+    ) -> ConsistencyProof:
+        return self._tree().consistency_proof(old_size, new_size)
+
+
 def sign_checkpoint(
     log_key: Ed25519PrivateKey,
     log_id: str,
@@ -110,9 +173,11 @@ class TransparencyLog:
         self._key = log_key
         self._log_id = log_id
         self._checkpoints: list[Checkpoint] = []
+        self._lock = threading.RLock()
 
     def __len__(self) -> int:
-        return len(self._tree)
+        with self._lock:
+            return len(self._tree)
 
     @property
     def log_id(self) -> str:
@@ -123,29 +188,36 @@ class TransparencyLog:
         return self._key.public_key()
 
     def append_record(self, record: Any) -> tuple[int, InclusionProof]:
-        """Append an immutable record snapshot and return its current audit path."""
-        index = self._tree.append(record)
-        return index, self._tree.inclusion_proof(index)
+        """Append and anchor an immutable record under a signed checkpoint."""
+        receipt = self.append_and_checkpoint(record)
+        return receipt.index, receipt.proof
 
     def append_and_checkpoint(self, record: Any) -> LogReceipt:
         """Append a record and immediately anchor it under a signed checkpoint."""
-        index, proof = self.append_record(record)
-        return LogReceipt(index=index, proof=proof, checkpoint=self.checkpoint())
+        with self._lock:
+            index = self._tree.append(record)
+            proof = self._tree.inclusion_proof(index)
+            checkpoint = self._checkpoint_locked()
+            return LogReceipt(index=index, proof=proof, checkpoint=checkpoint)
 
     def get_record(self, index: int) -> Any:
         """Return a fresh copy of one record."""
-        return self._tree.get_record(index)
+        with self._lock:
+            return self._tree.get_record(index)
 
     def iter_records(self) -> Iterator[Any]:
         """Yield fresh record copies in append order."""
-        for index in range(len(self)):
-            yield self.get_record(index)
+        return self.snapshot().iter_records()
 
     def checkpoint(self) -> Checkpoint:
         """Return the existing checkpoint at this size, or sign a new one."""
-        size = len(self)
-        root = self.current_root()
-        latest = self.latest_checkpoint
+        with self._lock:
+            return self._checkpoint_locked()
+
+    def _checkpoint_locked(self) -> Checkpoint:
+        size = len(self._tree)
+        root = self._tree.root()
+        latest = self._checkpoints[-1] if self._checkpoints else None
         if latest is not None and latest.tree_size == size:
             if latest.root != root:
                 raise RuntimeError("same tree size produced a different root")
@@ -158,18 +230,29 @@ class TransparencyLog:
     @property
     def latest_checkpoint(self) -> Checkpoint | None:
         """Return the latest signed snapshot, if one was published."""
-        return self._checkpoints[-1] if self._checkpoints else None
+        with self._lock:
+            return self._checkpoints[-1] if self._checkpoints else None
 
     def checkpoint_at_size(self, tree_size: int) -> Checkpoint | None:
         """Return the checkpoint for an exact historical size, if published."""
-        for checkpoint in reversed(self._checkpoints):
-            if checkpoint.tree_size == tree_size:
-                return checkpoint
-        return None
+        with self._lock:
+            for checkpoint in reversed(self._checkpoints):
+                if checkpoint.tree_size == tree_size:
+                    return checkpoint
+            return None
 
     def checkpoint_history(self) -> tuple[Checkpoint, ...]:
         """Return immutable checkpoint history ordered by tree size."""
-        return tuple(self._checkpoints)
+        with self._lock:
+            return tuple(self._checkpoints)
+
+    def snapshot(self) -> LogSnapshot:
+        """Return one coherent detached view of records and checkpoints."""
+        with self._lock:
+            return LogSnapshot(
+                self._tree.canonical_records(),
+                tuple(self._checkpoints),
+            )
 
     @staticmethod
     def verify_checkpoint(
@@ -224,21 +307,25 @@ class TransparencyLog:
         return MerkleLog.verify_consistency(old.root, new.root, proof)
 
     def current_root(self) -> str:
-        return self._tree.root()
+        with self._lock:
+            return self._tree.root()
 
     def root_at(self, tree_size: int) -> str:
-        return self._tree.root(tree_size)
+        with self._lock:
+            return self._tree.root(tree_size)
 
     def inclusion_proof(
         self,
         index: int,
         tree_size: int | None = None,
     ) -> InclusionProof:
-        return self._tree.inclusion_proof(index, tree_size)
+        with self._lock:
+            return self._tree.inclusion_proof(index, tree_size)
 
     def consistency_proof(
         self,
         old_size: int,
         new_size: int | None = None,
     ) -> ConsistencyProof:
-        return self._tree.consistency_proof(old_size, new_size)
+        with self._lock:
+            return self._tree.consistency_proof(old_size, new_size)

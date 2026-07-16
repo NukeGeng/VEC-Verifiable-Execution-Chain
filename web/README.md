@@ -7,7 +7,8 @@
 - **Frontend:** `web/static/index.html` (+ `app.js`, `style.css`) — một trang, gọi API, vẽ chuỗi và log.
 - **State:** khi chạy trực tiếp, server dùng SQLite tại `.vec/vec.sqlite3`; đặt
   `VEC_DB_PATH` để đổi vị trí. Keys, attested session, replay claims, records và
-  checkpoints được giữ qua restart. Import/app factory mặc định dùng state tạm.
+  checkpoints được giữ qua restart. WSGI export `web.server:app` cũng dùng
+  database này; chỉ `create_app()` không truyền `DATABASE` mới dùng state tạm.
 
 ## API (backend trả JSON, không trả HTML)
 | Method | Endpoint | Trả về |
@@ -22,13 +23,16 @@ Inclusion proofs are bound to the exact signed checkpoint `tree_size`. A client
 that retains an older checkpoint can use the consistency endpoint to verify that
 the newer signed tree is an append-only extension rather than rewritten history.
 
-SQLite bảo đảm record và checkpoint được commit nguyên tử, đồng thời phát hiện
-state cục bộ bị sửa. Tuy nhiên, nếu toàn bộ database cùng checkpoint bị rollback
-về một snapshot cũ thì máy chủ đơn lẻ không thể tự nhận ra; deployment thực tế
-cần publish/pin checkpoint ở một witness độc lập.
+SQLite commit replay claim, evidence record và checkpoint trong cùng transaction,
+đồng thời phát hiện state cục bộ bị sửa. Reset tăng trust-epoch generation nên
+worker còn giữ Env cũ sẽ bị từ chối ghi. Tuy nhiên, nếu mọi evidence mới hơn
+(history, log, checkpoint và generation) bị rollback/xóa đồng bộ thành một
+snapshot cũ nhưng tự nhất quán thì máy chủ đơn lẻ không thể tự nhận ra;
+deployment thực tế cần publish/pin checkpoint ở một witness độc lập.
 
 Các endpoint thay đổi state chỉ nhận POST. Reset chỉ bật trong demo/test mode và
-tạo một trust epoch mới (keys, replay state và log cũ đều bị xóa cục bộ).
+tạo một trust epoch mới (keys, replay state và log cũ đều bị xóa cục bộ). Worker
+khác còn giữ epoch cũ trả `409 retryable` một lần, tự reload rồi nhận request mới.
 
 Mỗi `link` serialize qua `Link.to_record()`; thêm `verified: bool` và `role` (client/middle/backend) để frontend tô màu.
 

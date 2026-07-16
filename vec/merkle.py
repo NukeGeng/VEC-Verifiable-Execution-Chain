@@ -104,6 +104,10 @@ class MerkleLog:
             raise TypeError("record index must be an integer")
         return json.loads(self._records[index].decode("utf-8"))
 
+    def canonical_records(self) -> tuple[bytes, ...]:
+        """Return immutable canonical bytes for a detached point-in-time view."""
+        return tuple(self._records)
+
     def _tree_size(self, tree_size: int | None) -> int:
         size = len(self) if tree_size is None else tree_size
         if type(size) is not int or not 0 <= size <= len(self):
