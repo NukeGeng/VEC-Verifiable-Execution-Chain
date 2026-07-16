@@ -5,18 +5,30 @@
 ## Kiến trúc
 - **Backend:** `web/server.py` — Flask (nhẹ). Tái dùng `vec.*` (KHÔNG viết lại logic). Mỗi endpoint chạy 1 kịch bản và trả JSON (chuỗi link + verdict + trạng thái log).
 - **Frontend:** `web/static/index.html` (+ `app.js`, `style.css`) — một trang, gọi API, vẽ chuỗi và log.
+- **State:** khi chạy trực tiếp, server dùng SQLite tại `.vec/vec.sqlite3`; đặt
+  `VEC_DB_PATH` để đổi vị trí. Keys, attested session, replay claims, records và
+  checkpoints được giữ qua restart. Import/app factory mặc định dùng state tạm.
 
 ## API (backend trả JSON, không trả HTML)
 | Method | Endpoint | Trả về |
 |---|---|---|
-| GET | `/api/scenario/<1..5>` | `{ scenario, payload, chain:[link...], verdict:{ok,reason,culprit,evidence}, log:{root, size}, anomaly? }` |
+| POST | `/api/scenario/<1..5>` | `{ scenario, payload, chain:[link...], verdict:{ok,reason,culprit,evidence}, log:{root, size}, anomaly? }` |
 | GET | `/api/log` | `{ root, size, leaves:[{request_id, time}] }` |
 | GET | `/api/log/proof/<index>` | `{ record, proof:{leaf_index,tree_size,hashes}, checkpoint:{...}, valid:true }` |
 | GET | `/api/log/consistency/<old_size>/<new_size>` | `{ old_checkpoint, new_checkpoint, proof:{old_size,new_size,hashes}, valid:true }` |
+| POST | `/api/reset` | Reset the local demo trust epoch (disabled outside demo/test mode). |
 
 Inclusion proofs are bound to the exact signed checkpoint `tree_size`. A client
 that retains an older checkpoint can use the consistency endpoint to verify that
 the newer signed tree is an append-only extension rather than rewritten history.
+
+SQLite bảo đảm record và checkpoint được commit nguyên tử, đồng thời phát hiện
+state cục bộ bị sửa. Tuy nhiên, nếu toàn bộ database cùng checkpoint bị rollback
+về một snapshot cũ thì máy chủ đơn lẻ không thể tự nhận ra; deployment thực tế
+cần publish/pin checkpoint ở một witness độc lập.
+
+Các endpoint thay đổi state chỉ nhận POST. Reset chỉ bật trong demo/test mode và
+tạo một trust epoch mới (keys, replay state và log cũ đều bị xóa cục bộ).
 
 Mỗi `link` serialize qua `Link.to_record()`; thêm `verified: bool` và `role` (client/middle/backend) để frontend tô màu.
 

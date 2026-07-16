@@ -35,7 +35,19 @@ from vec.log_service import Checkpoint, TransparencyLog
 from vec.merkle import MerkleLog
 from vec.policy import VerificationPolicy
 from vec.registry import Registry
-from vec.verifier import LOG_TAMPER, ReplayGuard, Verdict, verify_chain
+from vec.storage import (
+    SQLiteReplayGuard,
+    SQLiteStateStore,
+    SQLiteTransparencyLog,
+    StorageIntegrityError,
+)
+from vec.verifier import (
+    LOG_TAMPER,
+    ReplayGuard,
+    ReplayProtection,
+    Verdict,
+    verify_chain,
+)
 
 MEASUREMENT = "sha256:golden-runtime-v1"
 PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
@@ -69,8 +81,9 @@ class Env:
     verifier_priv: Any
     verifier_pub: Any
     log: TransparencyLog
-    guard: ReplayGuard
+    guard: ReplayProtection
     policy: VerificationPolicy
+    store: Optional[SQLiteStateStore] = None
     checkpoint: Optional[Checkpoint] = None  # latest published checkpoint
 
     @property
@@ -78,19 +91,10 @@ class Env:
         return self.svc.public_key
 
 
-def bootstrap() -> Env:
-    """Keys, registry, golden measurements, attested session, log, guard."""
-    reg = Registry()
-    ids = {name: Identity.create(name) for name in NODE_NAMES}
-    for identity in ids.values():
-        reg.register(identity)
-
-    svc_priv, _ = crypto.generate_keypair()
-    svc = AttestationService(
-        svc_priv,
-        expected_measurements={name: MEASUREMENT for name in NODE_NAMES},
-    )
-    reg.register_public("attestation-service", svc.public_key)
+def _issue_attested_session(
+    svc: AttestationService,
+    ids: dict[str, Identity],
+) -> AttestedSession:
     challenge = crypto.new_nonce()
     bundle = svc.attest_bundle(
         tuple(
@@ -99,10 +103,99 @@ def bootstrap() -> Env:
         ),
         challenge=challenge,
     )
-    attested_session = AttestedSession(challenge, bundle)
+    return AttestedSession(challenge, bundle)
 
-    verifier_priv, verifier_pub = crypto.generate_keypair()
-    log_priv, _ = crypto.generate_keypair()
+
+def _attested_session_valid(
+    attested: AttestedSession,
+    svc: AttestationService,
+    ids: dict[str, Identity],
+    *,
+    now: float,
+) -> bool:
+    bundle = attested.bundle
+    tokens = {token.node_id: token for token in bundle.tokens}
+    if (
+        attested.expected_challenge != bundle.challenge
+        or len(tokens) != len(bundle.tokens)
+        or set(tokens) != set(NODE_NAMES)
+    ):
+        return False
+    return all(
+        token.session_id == bundle.session_id
+        and token.challenge == bundle.challenge
+        and token.measurement == MEASUREMENT
+        and token.key_fingerprint == crypto.public_key_id(ids[name].public_key)
+        and AttestationService.verify_token(token, svc.public_key, now=now)
+        for name, token in tokens.items()
+    )
+
+
+def _bootstrap(store: SQLiteStateStore | None = None) -> Env:
+    """Build either an ephemeral or persistent VEC service environment."""
+    reg = Registry()
+    if store is None:
+        ids = {name: Identity.create(name) for name in NODE_NAMES}
+        svc_priv, _ = crypto.generate_keypair()
+        verifier_priv, verifier_pub = crypto.generate_keypair()
+        log_priv, _ = crypto.generate_keypair()
+    else:
+        ids = {}
+        for name in NODE_NAMES:
+            private_key = store.get_or_create_private_key(f"node:{name}")
+            ids[name] = Identity(name, private_key, private_key.public_key())
+        svc_priv = store.get_or_create_private_key("attestation-service")
+        verifier_priv = store.get_or_create_private_key("verifier")
+        verifier_pub = verifier_priv.public_key()
+        log_priv = store.get_or_create_private_key("transparency-log")
+    for identity in ids.values():
+        reg.register(identity)
+
+    svc = AttestationService(
+        svc_priv,
+        expected_measurements={name: MEASUREMENT for name in NODE_NAMES},
+    )
+    reg.register_public("attestation-service", svc.public_key)
+    if store is None:
+        attested_session = _issue_attested_session(svc, ids)
+        log: TransparencyLog = TransparencyLog(log_priv)
+        guard: ReplayProtection = ReplayGuard()
+    else:
+        session_record = store.load_active_session()
+        if session_record is None:
+            attested_session = _issue_attested_session(svc, ids)
+            store.save_active_session(attested_session.to_record())
+        else:
+            try:
+                persisted = AttestedSession.from_record(session_record)
+                # Verify signed contents at issuance even when normal expiry
+                # requires a fresh ceremony; corruption must not be hidden by
+                # auto-refresh.
+                issued_at = min(
+                    (token.issued_at for token in persisted.bundle.tokens),
+                    default=0.0,
+                )
+                persisted_valid = _attested_session_valid(
+                    persisted,
+                    svc,
+                    ids,
+                    now=issued_at,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise StorageIntegrityError(
+                    "invalid persisted attestation session fields"
+                ) from exc
+            if not persisted_valid:
+                raise StorageIntegrityError(
+                    "persisted attestation session failed verification"
+                )
+            if time.time() >= persisted.bundle.valid_until - 60.0:
+                persisted = _issue_attested_session(svc, ids)
+                store.save_active_session(persisted.to_record())
+            attested_session = persisted
+        log = SQLiteTransparencyLog(store, log_priv)
+        guard = SQLiteReplayGuard(store)
+
     policy = VerificationPolicy(
         expected_nodes=NODE_NAMES,
         forwarder_ids=frozenset({"middle"}),
@@ -111,9 +204,20 @@ def bootstrap() -> Env:
     return Env(
         ids=ids, reg=reg, svc=svc, attested_session=attested_session,
         verifier_priv=verifier_priv, verifier_pub=verifier_pub,
-        log=TransparencyLog(log_priv), guard=ReplayGuard(),
-        policy=policy,
+        log=log, guard=guard,
+        policy=policy, store=store,
+        checkpoint=log.latest_checkpoint,
     )
+
+
+def bootstrap() -> Env:
+    """Build a fresh in-memory environment for CLI and unit tests."""
+    return _bootstrap()
+
+
+def bootstrap_persistent(path: str) -> Env:
+    """Build a restart-safe environment backed by a local SQLite database."""
+    return _bootstrap(SQLiteStateStore(path))
 
 
 def fresh_attestation(
@@ -134,6 +238,8 @@ def fresh_attestation(
         challenge=challenge,
     )
     refreshed = AttestedSession(challenge, bundle)
+    if env.store is not None:
+        env.store.save_active_session(refreshed.to_record())
     env.attested_session = refreshed
     return refreshed
 

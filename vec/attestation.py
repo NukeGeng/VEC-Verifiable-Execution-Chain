@@ -52,6 +52,20 @@ class AttestationToken:
         """Return a serializable token record."""
         return {**self.core(), "signature": self.signature}
 
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestationToken":
+        """Parse an untrusted persisted token for subsequent verification."""
+        return cls(
+            session_id=record["session_id"],
+            node_id=record["node_id"],
+            measurement=record["measurement"],
+            key_fingerprint=record["key_fingerprint"],
+            challenge=record["challenge"],
+            issued_at=record["issued_at"],
+            valid_until=record["valid_until"],
+            signature=record["signature"],
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class AttestationBundle:
@@ -74,6 +88,17 @@ class AttestationBundle:
             "tokens": [token.to_record() for token in self.tokens],
         }
 
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestationBundle":
+        """Parse an untrusted persisted bundle for subsequent verification."""
+        return cls(
+            session_id=record["session_id"],
+            challenge=record["challenge"],
+            tokens=tuple(
+                AttestationToken.from_record(item) for item in record["tokens"]
+            ),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class AttestedSession:
@@ -81,6 +106,21 @@ class AttestedSession:
 
     expected_challenge: str
     bundle: AttestationBundle
+
+    def to_record(self) -> dict[str, Any]:
+        """Return the persistent verifier-owned challenge and signed response."""
+        return {
+            "expected_challenge": self.expected_challenge,
+            "bundle": self.bundle.to_record(),
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestedSession":
+        """Parse persisted session state for subsequent semantic verification."""
+        return cls(
+            expected_challenge=record["expected_challenge"],
+            bundle=AttestationBundle.from_record(record["bundle"]),
+        )
 
 
 class AttestationService:

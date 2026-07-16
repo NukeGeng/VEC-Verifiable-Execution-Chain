@@ -84,6 +84,15 @@ class MerkleLog:
     def append(self, record: Any) -> int:
         """Append one canonical snapshot and return its zero-based index."""
         encoded = crypto.canonical(record)
+        return self.append_canonical(encoded)
+
+    def append_canonical(self, encoded: bytes) -> int:
+        """Append validated canonical JSON bytes from persistent storage."""
+        if not isinstance(encoded, bytes):
+            raise TypeError("canonical record must be bytes")
+        decoded = json.loads(encoded.decode("utf-8"))
+        if crypto.canonical(decoded) != encoded:
+            raise ValueError("stored record is not canonical JSON")
         leaf = _leaf_hash(encoded)
         self._records.append(encoded)
         self._leaves.append(leaf)

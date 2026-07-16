@@ -11,8 +11,9 @@ a Verdict that localizes the culprit. Reuse the logic proven in the smoke test.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from . import crypto
 from .attestation import AttestationBundle, AttestationService, session_binding_ok
@@ -50,6 +51,7 @@ class ReplayGuard:
         # (request_id, node_id, session_id, counter)
         self._seen_counters: set[tuple[str, str, str, int]] = set()
         self._seen_nonces: set[str] = set()
+        self._lock = threading.Lock()
 
     def check_and_record(self, link: Link, request_id: str = "") -> bool:
         """
@@ -63,12 +65,46 @@ class ReplayGuard:
             many requests without flagging honest traffic, while re-submitting
             the same request replays both the request_id tuple and the nonces.
         """
-        counter_key = (request_id, link.node_id, link.session_id, link.counter)
-        if counter_key in self._seen_counters or link.nonce in self._seen_nonces:
-            return False
-        self._seen_counters.add(counter_key)
-        self._seen_nonces.add(link.nonce)
-        return True
+        return self.check_and_record_chain(request_id, [link]) is None
+
+    def check_and_record_chain(
+        self,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None:
+        """Atomically claim every link, returning the first replay conflict."""
+        pending_counters: set[tuple[str, str, str, int]] = set()
+        pending_nonces: set[str] = set()
+        with self._lock:
+            for link in chain:
+                counter_key = (
+                    request_id,
+                    link.node_id,
+                    link.session_id,
+                    link.counter,
+                )
+                if (
+                    counter_key in self._seen_counters
+                    or counter_key in pending_counters
+                    or link.nonce in self._seen_nonces
+                    or link.nonce in pending_nonces
+                ):
+                    return link
+                pending_counters.add(counter_key)
+                pending_nonces.add(link.nonce)
+            self._seen_counters.update(pending_counters)
+            self._seen_nonces.update(pending_nonces)
+        return None
+
+
+class ReplayProtection(Protocol):
+    """Storage-independent atomic replay-claim contract."""
+
+    def check_and_record_chain(
+        self,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None: ...
 
 
 def verify_chain(
@@ -80,7 +116,7 @@ def verify_chain(
     bundle: AttestationBundle,
     service_pub: Any,
     expected_challenge: str,
-    replay: ReplayGuard,
+    replay: ReplayProtection,
 ) -> Verdict:
     """
     TODO — implement the 6 checks (workflow §7.2), in order, stop at first FAIL:
@@ -96,7 +132,8 @@ def verify_chain(
       4. CONTINUITY: link[i].input_hash == link[i-1].output_hash    -> TAMPER_HOP @(i-1->i)
       5. POLICY    : for node_id in policy.forwarder_ids: input_hash == output_hash
                      -> else NODE_TAMPER @node_id   (its signature = non-repudiable proof)
-      6. REPLAY    : replay.check_and_record(link) for every link  -> else REPLAY @node
+      6. REPLAY    : atomically claim every link in the chain
+                     -> else REPLAY @first conflicting node
 
     On success return Verdict(request_id, ok=True). On failure set reason,
     culprit, and evidence (the offending link.core()).
@@ -243,12 +280,12 @@ def verify_chain(
             )
 
     # 6. REPLAY — no request-scoped counter tuple or nonce may repeat.
-    for link in chain:
-        if not replay.check_and_record(link, request_id):
-            return Verdict(
-                request_id, ok=False, reason=REPLAY,
-                culprit=link.node_id, evidence=[link.core()],
-                culprit_nodes=[link.node_id],
-            )
+    replayed = replay.check_and_record_chain(request_id, chain)
+    if replayed is not None:
+        return Verdict(
+            request_id, ok=False, reason=REPLAY,
+            culprit=replayed.node_id, evidence=[replayed.core()],
+            culprit_nodes=[replayed.node_id],
+        )
 
     return Verdict(request_id, ok=True)

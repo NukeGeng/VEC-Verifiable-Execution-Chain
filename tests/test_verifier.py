@@ -298,6 +298,25 @@ def test_shared_guard_accepts_distinct_requests() -> None:
     assert second.ok is True
 
 
+def test_in_memory_guard_does_not_claim_prefix_before_late_conflict() -> None:
+    ids, _, _, attested = _bootstrap()
+    result = _build(ids, attested)
+    guard = ReplayGuard()
+    assert guard.check_and_record_chain(
+        result.request_id,
+        [result.links[1]],
+    ) is None
+
+    assert guard.check_and_record_chain(
+        result.request_id,
+        result.links,
+    ) is result.links[1]
+    assert guard.check_and_record_chain(
+        result.request_id,
+        [result.links[0]],
+    ) is None
+
+
 def test_bad_session_wrong_link_binding() -> None:
     ids, reg, svc, attested = _bootstrap()
     result = _build(ids, attested, session_id="some-other-session")

@@ -52,6 +52,19 @@ class Checkpoint:
         """Return a JSON-compatible signed checkpoint record."""
         return {**self.core(), "signature": self.signature}
 
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> "Checkpoint":
+        """Parse a checkpoint record without treating its fields as trusted."""
+        return cls(
+            version=record["version"],
+            log_id=record["log_id"],
+            tree_size=record["tree_size"],
+            root=record["root"],
+            timestamp_ms=record["timestamp_ms"],
+            key_id=record["key_id"],
+            signature=record["signature"],
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class LogReceipt:
@@ -60,6 +73,27 @@ class LogReceipt:
     index: int
     proof: InclusionProof
     checkpoint: Checkpoint
+
+
+def sign_checkpoint(
+    log_key: Ed25519PrivateKey,
+    log_id: str,
+    tree_size: int,
+    root: str,
+) -> Checkpoint:
+    """Create one immutable checkpoint signed by the supplied log key."""
+    unsigned = Checkpoint(
+        version=1,
+        log_id=log_id,
+        tree_size=tree_size,
+        root=root,
+        timestamp_ms=time.time_ns() // 1_000_000,
+        key_id=crypto.public_key_id(log_key.public_key()),
+    )
+    return replace(
+        unsigned,
+        signature=crypto.sign(log_key, crypto.canonical(unsigned.core())),
+    )
 
 
 class TransparencyLog:
@@ -117,16 +151,7 @@ class TransparencyLog:
                 raise RuntimeError("same tree size produced a different root")
             return latest
 
-        unsigned = Checkpoint(
-            version=1,
-            log_id=self._log_id,
-            tree_size=size,
-            root=root,
-            timestamp_ms=time.time_ns() // 1_000_000,
-            key_id=crypto.public_key_id(self.public_key),
-        )
-        signature = crypto.sign(self._key, crypto.canonical(unsigned.core()))
-        checkpoint = replace(unsigned, signature=signature)
+        checkpoint = sign_checkpoint(self._key, self._log_id, size, root)
         self._checkpoints.append(checkpoint)
         return checkpoint
 
