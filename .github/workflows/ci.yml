@@ -18,6 +18,14 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
       - name: Run tests
-        run: pytest -q
+        run: python -m pytest -q
+      - name: Smoke test core CLI
+        run: python demo.py --scenario 1
+      - name: Smoke test advisory AI CLI offline
+        env:
+          ANTHROPIC_API_KEY: ""
+        run: python demo_ai.py
+      - name: Smoke test Flask application import
+        run: python -c "import web.server"
