@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import crypto
-from .attestation import AttestationToken, AttestationService, session_binding_ok
+from .attestation import AttestationBundle, AttestationService, session_binding_ok
 from .chain import Link
 from .policy import VerificationPolicy
 from .registry import Registry
@@ -74,18 +74,20 @@ class ReplayGuard:
 def verify_chain(
     request_id: str,
     chain: list[Link],
+    *,
     policy: VerificationPolicy,
     registry: Registry,
-    token: AttestationToken,
-    service_pub,
+    bundle: AttestationBundle,
+    service_pub: Any,
+    expected_challenge: str,
     replay: ReplayGuard,
 ) -> Verdict:
     """
     TODO — implement the 6 checks (workflow §7.2), in order, stop at first FAIL:
 
-      1. SESSION   : AttestationService.verify(token, service_pub) AND
-                     session_binding_ok(token, chain[i].session_id for all i)
-                     -> else Verdict(reason=BAD_SESSION)
+      1. SESSION   : all trusted-route nodes have a valid token bound to the
+                     expected challenge, session, measurement, and registry key;
+                     every link references that session -> BAD_SESSION otherwise
       2. SIGNATURE : for each link, crypto.verify(registry.public_key(node_id),
                      canonical(link.core()), link.signature); unknown node => FORGED
       3. CHAINING  : exact trusted topology, consecutive counters, and
@@ -99,17 +101,67 @@ def verify_chain(
     On success return Verdict(request_id, ok=True). On failure set reason,
     culprit, and evidence (the offending link.core()).
     """
-    # 1. SESSION — attestation valid, not expired, and every link binds to it.
-    if not AttestationService.verify(token, service_pub):
+    # 1. SESSION — the challenge is verifier-owned; the incoming bundle cannot
+    #    choose it. Every trusted-route node must have exactly one valid token.
+    if (
+        not expected_challenge
+        or bundle.challenge != expected_challenge
+        or not bundle.session_id
+    ):
         return Verdict(
             request_id, ok=False, reason=BAD_SESSION,
-            culprit="session", evidence=[token.core()],
+            culprit="session",
+            evidence=[{
+                "attestation_error": "challenge or bundle session mismatch",
+                "bundle_session_id": bundle.session_id,
+            }],
         )
-    for link in chain:
-        if not session_binding_ok(token, link.session_id):
+
+    token_by_node = {token.node_id: token for token in bundle.tokens}
+    actual_token_nodes = tuple(token.node_id for token in bundle.tokens)
+    if (
+        len(token_by_node) != len(bundle.tokens)
+        or set(token_by_node) != set(policy.expected_nodes)
+    ):
+        return Verdict(
+            request_id, ok=False, reason=BAD_SESSION,
+            culprit="session",
+            evidence=[{
+                "attestation_error": "token set does not match trusted route",
+                "expected_nodes": list(policy.expected_nodes),
+                "token_nodes": list(actual_token_nodes),
+            }],
+        )
+
+    for node_id in policy.expected_nodes:
+        token = token_by_node[node_id]
+        node_pub = registry.public_key(node_id)
+        token_valid = (
+            token.session_id == bundle.session_id
+            and token.challenge == bundle.challenge
+            and node_pub is not None
+            and token.key_fingerprint == crypto.public_key_id(node_pub)
+            and AttestationService.verify_token(token, service_pub)
+        )
+        if not token_valid:
             return Verdict(
                 request_id, ok=False, reason=BAD_SESSION,
-                culprit="session", evidence=[link.core()],
+                culprit="session",
+                evidence=[{
+                    "attestation_error": f"invalid token for {node_id}",
+                    "token": token.core(),
+                }],
+            )
+
+    for link in chain:
+        if not session_binding_ok(bundle, link.session_id):
+            return Verdict(
+                request_id, ok=False, reason=BAD_SESSION,
+                culprit="session",
+                evidence=[{
+                    "attestation_error": "link session mismatch",
+                    "link": link.core(),
+                }],
             )
 
     # 2. SIGNATURE — each link signed by a key known to the registry.

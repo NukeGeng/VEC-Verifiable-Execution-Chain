@@ -24,7 +24,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from vec import crypto
-from vec.attestation import AttestationService, AttestationToken
+from vec.attestation import (
+    AttestationClaim,
+    AttestationService,
+    AttestedSession,
+)
 from vec.chain import ChainResult, Envelope, Identity, Link, Node, build_chain
 from vec.incident import AnomalyEvent, handle_failure
 from vec.log_service import Checkpoint, TransparencyLog
@@ -61,7 +65,7 @@ class Env:
     ids: dict[str, Identity]
     reg: Registry
     svc: AttestationService
-    token: AttestationToken
+    attested_session: AttestedSession
     verifier_priv: Any
     verifier_pub: Any
     log: TransparencyLog
@@ -87,7 +91,15 @@ def bootstrap() -> Env:
         expected_measurements={name: MEASUREMENT for name in NODE_NAMES},
     )
     reg.register_public("attestation-service", svc.public_key)
-    token = svc.attest("client", measurement=MEASUREMENT)
+    challenge = crypto.new_nonce()
+    bundle = svc.attest_bundle(
+        tuple(
+            AttestationClaim(name, MEASUREMENT, ids[name].public_key)
+            for name in NODE_NAMES
+        ),
+        challenge=challenge,
+    )
+    attested_session = AttestedSession(challenge, bundle)
 
     verifier_priv, verifier_pub = crypto.generate_keypair()
     log_priv, _ = crypto.generate_keypair()
@@ -97,18 +109,33 @@ def bootstrap() -> Env:
         transformer_ids=frozenset({"backend"}),
     )
     return Env(
-        ids=ids, reg=reg, svc=svc, token=token,
+        ids=ids, reg=reg, svc=svc, attested_session=attested_session,
         verifier_priv=verifier_priv, verifier_pub=verifier_pub,
         log=TransparencyLog(log_priv), guard=ReplayGuard(),
         policy=policy,
     )
 
 
-def fresh_token(env: Env, margin_seconds: float = 60.0) -> AttestationToken:
-    """Re-attest when the session token nears expiry (§8.1 BAD_SESSION action)."""
-    if time.time() >= env.token.valid_until - margin_seconds:
-        env.token = env.svc.attest("client", measurement=MEASUREMENT)
-    return env.token
+def fresh_attestation(
+    env: Env,
+    margin_seconds: float = 60.0,
+) -> AttestedSession:
+    """Atomically replace the all-node bundle when it nears expiry."""
+    current = env.attested_session
+    if time.time() < current.bundle.valid_until - margin_seconds:
+        return current
+
+    challenge = crypto.new_nonce()
+    bundle = env.svc.attest_bundle(
+        tuple(
+            AttestationClaim(name, MEASUREMENT, env.ids[name].public_key)
+            for name in NODE_NAMES
+        ),
+        challenge=challenge,
+    )
+    refreshed = AttestedSession(challenge, bundle)
+    env.attested_session = refreshed
+    return refreshed
 
 
 def make_chain(
@@ -118,14 +145,17 @@ def make_chain(
     honest_report: bool = True,
 ) -> ChainResult:
     """Run one request client -> middle -> backend under the current session."""
-    token = fresh_token(env)
+    attested = fresh_attestation(env)
     client = Node(env.ids["client"])
     middle = Node(
         env.ids["middle"], transform=transform, honest_report=honest_report,
     )
     backend = Node(env.ids["backend"])
     return build_chain(
-        client, [middle, backend], PAYLOAD, session_id=token.session_id
+        client,
+        [middle, backend],
+        PAYLOAD,
+        session_id=attested.bundle.session_id,
     )
 
 
@@ -147,9 +177,16 @@ def forge_link(orig: Link, signer: Identity) -> Link:
 
 def verify(env: Env, result: ChainResult) -> Verdict:
     """Audit a chain with the env's persistent replay guard."""
+    attested = env.attested_session
     return verify_chain(
-        result.request_id, result.links, env.policy,
-        env.reg, env.token, env.svc_pub, env.guard,
+        result.request_id,
+        result.links,
+        policy=env.policy,
+        registry=env.reg,
+        bundle=attested.bundle,
+        service_pub=env.svc_pub,
+        expected_challenge=attested.expected_challenge,
+        replay=env.guard,
     )
 
 
