@@ -17,6 +17,7 @@ from typing import Any, Optional
 from . import crypto
 from .attestation import AttestationToken, AttestationService, session_binding_ok
 from .chain import Link
+from .policy import VerificationPolicy
 from .registry import Registry
 
 # Failure codes (workflow §7.2 / §8.1)
@@ -73,6 +74,7 @@ class ReplayGuard:
 def verify_chain(
     request_id: str,
     chain: list[Link],
+    policy: VerificationPolicy,
     forwarder_ids: set[str],
     registry: Registry,
     token: AttestationToken,
@@ -87,7 +89,9 @@ def verify_chain(
                      -> else Verdict(reason=BAD_SESSION)
       2. SIGNATURE : for each link, crypto.verify(registry.public_key(node_id),
                      canonical(link.core()), link.signature); unknown node => FORGED
-      3. CHAINING  : link[i].prev_link_hash == link[i-1].digest()   -> CHAIN_BROKEN @i
+      3. CHAINING  : exact trusted topology, consecutive counters, and
+                     link[i].prev_link_hash == link[i-1].digest()
+                     -> CHAIN_BROKEN @i
       4. CONTINUITY: link[i].input_hash == link[i-1].output_hash    -> TAMPER_HOP @(i-1->i)
       5. POLICY    : for node_id in forwarder_ids: input_hash == output_hash
                      -> else NODE_TAMPER @node_id   (its signature = non-repudiable proof)
@@ -140,6 +144,16 @@ def verify_chain(
             request_id, ok=False, reason=CHAIN_BROKEN,
             culprit=genesis.node_id, evidence=[genesis.core()],
             culprit_nodes=[genesis.node_id],
+        )
+    actual_nodes = tuple(link.node_id for link in chain)
+    if actual_nodes != policy.expected_nodes:
+        return Verdict(
+            request_id, ok=False, reason=CHAIN_BROKEN,
+            culprit="route",
+            evidence=[{
+                "expected_nodes": list(policy.expected_nodes),
+                "actual_nodes": list(actual_nodes),
+            }],
         )
     for i in range(1, len(chain)):
         if (

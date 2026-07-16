@@ -29,6 +29,7 @@ from vec.chain import ChainResult, Envelope, Identity, Link, Node, build_chain
 from vec.incident import AnomalyEvent, handle_failure
 from vec.log_service import Checkpoint, TransparencyLog
 from vec.merkle import MerkleLog
+from vec.policy import VerificationPolicy
 from vec.registry import Registry
 from vec.verifier import LOG_TAMPER, ReplayGuard, Verdict, verify_chain
 
@@ -65,6 +66,7 @@ class Env:
     verifier_pub: Any
     log: TransparencyLog
     guard: ReplayGuard
+    policy: VerificationPolicy
     checkpoint: Optional[Checkpoint] = None  # latest published checkpoint
 
     @property
@@ -89,10 +91,15 @@ def bootstrap() -> Env:
 
     verifier_priv, verifier_pub = crypto.generate_keypair()
     log_priv, _ = crypto.generate_keypair()
+    policy = VerificationPolicy(
+        expected_nodes=NODE_NAMES,
+        forwarder_ids=frozenset({"middle"}),
+    )
     return Env(
         ids=ids, reg=reg, svc=svc, token=token,
         verifier_priv=verifier_priv, verifier_pub=verifier_pub,
         log=TransparencyLog(log_priv), guard=ReplayGuard(),
+        policy=policy,
     )
 
 
@@ -141,7 +148,7 @@ def forge_link(orig: Link, signer: Identity) -> Link:
 def verify(env: Env, result: ChainResult) -> Verdict:
     """Audit a chain with the env's persistent replay guard."""
     return verify_chain(
-        result.request_id, result.links, result.forwarder_ids,
+        result.request_id, result.links, env.policy, result.forwarder_ids,
         env.reg, env.token, env.svc_pub, env.guard,
     )
 

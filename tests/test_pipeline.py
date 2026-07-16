@@ -13,6 +13,7 @@ from vec.attestation import AttestationService
 from vec.chain import Identity, Link, Node, build_chain
 from vec.incident import handle_failure
 from vec.log_service import TransparencyLog
+from vec.policy import VerificationPolicy
 from vec.registry import Registry
 from vec.verifier import FORGED, NODE_TAMPER, ReplayGuard, verify_chain
 
@@ -21,6 +22,10 @@ from vec_ai.pipeline import analyze, load_anomaly_events
 PAYLOAD = {"action": "transfer", "amount": 100}
 N_TAMPER = 20
 BACKGROUND_NODES = [f"proxy-{i}" for i in range(10)]
+POLICY = VerificationPolicy(
+    expected_nodes=("client", "middle", "backend"),
+    forwarder_ids=frozenset({"middle"}),
+)
 
 
 def _bootstrap():
@@ -39,7 +44,7 @@ def _bootstrap():
 
 def _verify(ids, reg, svc_pub, token, result):
     return verify_chain(
-        result.request_id, result.links, result.forwarder_ids,
+        result.request_id, result.links, POLICY, result.forwarder_ids,
         reg, token, svc_pub, ReplayGuard(),
     )
 
