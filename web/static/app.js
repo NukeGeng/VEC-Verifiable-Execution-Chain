@@ -7,9 +7,11 @@ const short = (h) => (h ? String(h).slice(0, 8) : "—");
 // implicated hop, distinct from a single guilty node.
 const HOP_REASONS = ["TAMPER_HOP", "CHAIN_BROKEN"];
 
-async function getJSON(url) {
-  const res = await fetch(url);
-  return res.json();
+async function getJSON(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
 }
 
 // Exact membership in the verdict's structured culprit_nodes list — never
@@ -124,7 +126,7 @@ async function refreshLog(logDemo) {
 }
 
 async function runScenario(n) {
-  const data = await getJSON(`/api/scenario/${n}`);
+  const data = await getJSON(`/api/scenario/${n}`, { method: "POST" });
   renderVerdict(data.verdict);
   renderChain(data.chain, data.verdict);
   renderDiff(data.payload, data.delivered);
@@ -136,7 +138,7 @@ document.querySelectorAll(".scn").forEach((btn) =>
   btn.addEventListener("click", () => runScenario(Number(btn.dataset.n)))
 );
 $("#reset").addEventListener("click", async () => {
-  await getJSON("/api/reset");
+  await getJSON("/api/reset", { method: "POST" });
   $("#events").innerHTML = "";
   $("#verdict").className = "verdict";
   $("#verdict").textContent = "Log đã reset. Chọn một kịch bản.";

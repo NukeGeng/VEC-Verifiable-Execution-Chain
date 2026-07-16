@@ -15,9 +15,9 @@ PAYLOAD = {"action": "transfer", "to": "alice", "amount": 100}
 
 def _honest_chain():
     ids = {name: Identity.create(name) for name in ("client", "middle", "backend")}
-    client = Node(ids["client"], is_forwarder=False)
-    middle = Node(ids["middle"], is_forwarder=True)
-    backend = Node(ids["backend"], is_forwarder=False)
+    client = Node(ids["client"])
+    middle = Node(ids["middle"])
+    backend = Node(ids["backend"])
     result = build_chain(client, [middle, backend], PAYLOAD, session_id="s1")
     return ids, result
 
@@ -51,7 +51,6 @@ def test_continuity_holds_on_honest_path() -> None:
 def test_forwarder_input_equals_output() -> None:
     """A pure forwarder (middle) does not change the payload."""
     _, result = _honest_chain()
-    assert "middle" in result.forwarder_ids
     middle = next(link for link in result.links if link.node_id == "middle")
     assert middle.input_hash == middle.output_hash
 

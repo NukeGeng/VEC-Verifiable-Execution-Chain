@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from vec.log_service import TransparencyLog
+from vec.log_service import LogSnapshot, TransparencyLog
 
 from .detector import (
     Campaign,
@@ -32,16 +32,16 @@ class AnalysisResult:
     report: str
 
 
-def load_anomaly_events(log: TransparencyLog) -> list[dict[str, Any]]:
+def load_anomaly_events(
+    log: TransparencyLog | LogSnapshot,
+) -> list[dict[str, Any]]:
     """
     Read AnomalyEvent records (tagged "type": "anomaly" by
     AnomalyEvent.to_record) from the log and map them to the incident dicts the
     detector consumes. READ-ONLY.
     """
     events: list[dict[str, Any]] = []
-    tree = log.tree
-    for i in range(len(tree)):
-        record = tree.get_record(i)
+    for record in log.iter_records():
         if isinstance(record, dict) and record.get("type") == "anomaly":
             events.append({
                 "request_id": record.get("request_id", "?"),

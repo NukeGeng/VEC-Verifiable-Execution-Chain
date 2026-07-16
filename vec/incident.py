@@ -61,6 +61,28 @@ class AnomalyEvent:
         return {**self.core(), "signature": self.signature, "type": "anomaly"}
 
 
+def build_anomaly_event(
+    verdict: Verdict,
+    verifier_key: Ed25519PrivateKey,
+) -> AnomalyEvent:
+    """Create signed incident evidence without causing external side effects."""
+    event = AnomalyEvent(
+        request_id=verdict.request_id,
+        reason=verdict.reason,
+        culprit=verdict.culprit,
+        evidence=verdict.evidence,
+        time=time.time(),
+    )
+    event.signature = crypto.sign(verifier_key, crypto.canonical(event.core()))
+    return event
+
+
+def emit_alert(event: AnomalyEvent, alert: Callable[[str], None]) -> None:
+    """Emit an alert only after its signed evidence has committed."""
+    action = ACTIONS.get(event.reason, "investigate")
+    alert(f"[{event.reason}] culprit={event.culprit} -> {action}")
+
+
 def handle_failure(
     verdict: Verdict,
     verifier_key: Ed25519PrivateKey,
@@ -73,19 +95,10 @@ def handle_failure(
     The signed AnomalyEvent is appended to the log so the *detection itself* is
     non-repudiable. Enforcement (block/drop) is left to the caller per ACTIONS.
     """
-    event = AnomalyEvent(
-        request_id=verdict.request_id,
-        reason=verdict.reason,
-        culprit=verdict.culprit,
-        evidence=verdict.evidence,
-        time=time.time(),
-    )
-    event.signature = crypto.sign(verifier_key, crypto.canonical(event.core()))
-
-    log.append_record(event.to_record())
+    event = build_anomaly_event(verdict, verifier_key)
+    log.append_and_checkpoint(event.to_record())
 
     if alert:
-        action = ACTIONS.get(verdict.reason, "investigate")
-        alert(f"[{verdict.reason}] culprit={verdict.culprit} -> {action}")
+        emit_alert(event, alert)
 
     return event

@@ -5,9 +5,15 @@ web/server.py, so this suite is what guarantees the CLI and the web UI agree).
 
 from __future__ import annotations
 
-from scenarios import bootstrap, run_scenario
+import threading
+import time
+from dataclasses import replace
+
+import scenarios
+from scenarios import bootstrap, fresh_attestation, make_chain, run_scenario, verify
 from vec.merkle import MerkleLog
 from vec.verifier import (
+    BAD_SESSION,
     FORGED,
     LOG_TAMPER,
     NODE_TAMPER,
@@ -68,8 +74,8 @@ def test_scenario_5_does_not_corrupt_shared_log() -> None:
     # Shared log grew only by the anomaly event — no leaf was rewritten.
     assert env.log.current_root() == env.checkpoint.root
     assert env.log.current_root() != root_demo_free  # anomaly appended
-    record = env.log.tree.get_record(0)
-    proof = env.log.tree.inclusion_proof(0)
+    record = env.log.get_record(0)
+    proof = env.log.inclusion_proof(0, env.checkpoint.tree_size)
     assert MerkleLog.verify_inclusion(record, proof, env.checkpoint.root)
 
 
@@ -80,3 +86,75 @@ def test_scenarios_share_one_session_without_false_replay() -> None:
         outcome = run_scenario(env, n)
         if n == 1:
             assert outcome.verdict.ok is True, "honest rerun flagged as replay"
+
+
+def test_rotation_does_not_break_an_inflight_request() -> None:
+    env = bootstrap()
+    inflight = make_chain(env)
+
+    rotated = fresh_attestation(env, margin_seconds=10_000)
+    verdict = verify(env, inflight)
+
+    assert rotated.bundle.session_id != inflight.session_id
+    assert verdict.ok is True
+
+
+def test_unknown_result_session_never_falls_back_to_active() -> None:
+    env = bootstrap()
+    result = make_chain(env)
+    result.session_id = "unknown-session"
+
+    verdict = verify(env, result)
+
+    assert verdict.ok is False
+    assert verdict.reason == BAD_SESSION
+
+
+def test_concurrent_refresh_publishes_one_session(
+    monkeypatch,
+) -> None:
+    env = bootstrap()
+    current = env.attested_session
+    near_expiry = replace(
+        current,
+        bundle=replace(
+            current.bundle,
+            tokens=tuple(
+                replace(token, valid_until=time.time() + 30.0)
+                for token in current.bundle.tokens
+            ),
+        ),
+    )
+    env.attested_session = near_expiry
+    env._attested_sessions[current.bundle.session_id] = near_expiry
+
+    original_issue = scenarios._issue_attested_session
+    issue_count = 0
+
+    def counted_issue(*args, **kwargs):
+        nonlocal issue_count
+        issue_count += 1
+        return original_issue(*args, **kwargs)
+
+    monkeypatch.setattr(scenarios, "_issue_attested_session", counted_issue)
+    barrier = threading.Barrier(2)
+    session_ids: list[str] = []
+    errors: list[BaseException] = []
+
+    def refresh() -> None:
+        try:
+            barrier.wait()
+            session_ids.append(fresh_attestation(env).bundle.session_id)
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=refresh) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert all(not thread.is_alive() for thread in threads)
+    assert issue_count == 1
+    assert len(set(session_ids)) == 1

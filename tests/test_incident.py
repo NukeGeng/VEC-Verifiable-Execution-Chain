@@ -47,8 +47,8 @@ def test_anomaly_event_is_appended_to_log() -> None:
 
     event = handle_failure(_fail_verdict(), verifier_priv, log)
 
-    assert len(log.tree) == 1
-    proof = log.tree.inclusion_proof(0)
+    assert len(log) == 1
+    proof = log.inclusion_proof(0)
     assert MerkleLog.verify_inclusion(
         event.to_record(), proof, log.current_root()
     ) is True

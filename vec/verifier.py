@@ -11,12 +11,14 @@ a Verdict that localizes the culprit. Reuse the logic proven in the smoke test.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from . import crypto
-from .attestation import AttestationToken, AttestationService, session_binding_ok
+from .attestation import AttestationBundle, AttestationService, session_binding_ok
 from .chain import Link
+from .policy import VerificationPolicy
 from .registry import Registry
 
 # Failure codes (workflow §7.2 / §8.1)
@@ -49,6 +51,7 @@ class ReplayGuard:
         # (request_id, node_id, session_id, counter)
         self._seen_counters: set[tuple[str, str, str, int]] = set()
         self._seen_nonces: set[str] = set()
+        self._lock = threading.Lock()
 
     def check_and_record(self, link: Link, request_id: str = "") -> bool:
         """
@@ -62,51 +65,140 @@ class ReplayGuard:
             many requests without flagging honest traffic, while re-submitting
             the same request replays both the request_id tuple and the nonces.
         """
-        counter_key = (request_id, link.node_id, link.session_id, link.counter)
-        if counter_key in self._seen_counters or link.nonce in self._seen_nonces:
-            return False
-        self._seen_counters.add(counter_key)
-        self._seen_nonces.add(link.nonce)
-        return True
+        return self.check_and_record_chain(request_id, [link]) is None
+
+    def check_and_record_chain(
+        self,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None:
+        """Atomically claim every link, returning the first replay conflict."""
+        pending_counters: set[tuple[str, str, str, int]] = set()
+        pending_nonces: set[str] = set()
+        with self._lock:
+            for link in chain:
+                counter_key = (
+                    request_id,
+                    link.node_id,
+                    link.session_id,
+                    link.counter,
+                )
+                if (
+                    counter_key in self._seen_counters
+                    or counter_key in pending_counters
+                    or link.nonce in self._seen_nonces
+                    or link.nonce in pending_nonces
+                ):
+                    return link
+                pending_counters.add(counter_key)
+                pending_nonces.add(link.nonce)
+            self._seen_counters.update(pending_counters)
+            self._seen_nonces.update(pending_nonces)
+        return None
+
+
+class ReplayProtection(Protocol):
+    """Storage-independent atomic replay-claim contract."""
+
+    def check_and_record_chain(
+        self,
+        request_id: str,
+        chain: list[Link],
+    ) -> Link | None: ...
 
 
 def verify_chain(
     request_id: str,
     chain: list[Link],
-    forwarder_ids: set[str],
+    *,
+    policy: VerificationPolicy,
     registry: Registry,
-    token: AttestationToken,
-    service_pub,
-    replay: ReplayGuard,
+    bundle: AttestationBundle,
+    service_pub: Any,
+    expected_challenge: str,
+    replay: ReplayProtection,
 ) -> Verdict:
     """
     TODO — implement the 6 checks (workflow §7.2), in order, stop at first FAIL:
 
-      1. SESSION   : AttestationService.verify(token, service_pub) AND
-                     session_binding_ok(token, chain[i].session_id for all i)
-                     -> else Verdict(reason=BAD_SESSION)
+      1. SESSION   : all trusted-route nodes have a valid token bound to the
+                     expected challenge, session, measurement, and registry key;
+                     every link references that session -> BAD_SESSION otherwise
       2. SIGNATURE : for each link, crypto.verify(registry.public_key(node_id),
                      canonical(link.core()), link.signature); unknown node => FORGED
-      3. CHAINING  : link[i].prev_link_hash == link[i-1].digest()   -> CHAIN_BROKEN @i
+      3. CHAINING  : exact trusted topology, consecutive counters, and
+                     link[i].prev_link_hash == link[i-1].digest()
+                     -> CHAIN_BROKEN @i
       4. CONTINUITY: link[i].input_hash == link[i-1].output_hash    -> TAMPER_HOP @(i-1->i)
-      5. POLICY    : for node_id in forwarder_ids: input_hash == output_hash
+      5. POLICY    : for node_id in policy.forwarder_ids: input_hash == output_hash
                      -> else NODE_TAMPER @node_id   (its signature = non-repudiable proof)
-      6. REPLAY    : replay.check_and_record(link) for every link  -> else REPLAY @node
+      6. REPLAY    : atomically claim every link in the chain
+                     -> else REPLAY @first conflicting node
 
     On success return Verdict(request_id, ok=True). On failure set reason,
     culprit, and evidence (the offending link.core()).
     """
-    # 1. SESSION — attestation valid, not expired, and every link binds to it.
-    if not AttestationService.verify(token, service_pub):
+    # 1. SESSION — the challenge is verifier-owned; the incoming bundle cannot
+    #    choose it. Every trusted-route node must have exactly one valid token.
+    if (
+        not expected_challenge
+        or bundle.challenge != expected_challenge
+        or not bundle.session_id
+    ):
         return Verdict(
             request_id, ok=False, reason=BAD_SESSION,
-            culprit="session", evidence=[token.core()],
+            culprit="session",
+            evidence=[{
+                "attestation_error": "challenge or bundle session mismatch",
+                "bundle_session_id": bundle.session_id,
+            }],
         )
-    for link in chain:
-        if not session_binding_ok(token, link.session_id):
+
+    token_by_node = {token.node_id: token for token in bundle.tokens}
+    actual_token_nodes = tuple(token.node_id for token in bundle.tokens)
+    if (
+        len(token_by_node) != len(bundle.tokens)
+        or set(token_by_node) != set(policy.expected_nodes)
+    ):
+        return Verdict(
+            request_id, ok=False, reason=BAD_SESSION,
+            culprit="session",
+            evidence=[{
+                "attestation_error": "token set does not match trusted route",
+                "expected_nodes": list(policy.expected_nodes),
+                "token_nodes": list(actual_token_nodes),
+            }],
+        )
+
+    for node_id in policy.expected_nodes:
+        token = token_by_node[node_id]
+        node_pub = registry.public_key(node_id)
+        token_valid = (
+            token.session_id == bundle.session_id
+            and token.challenge == bundle.challenge
+            and node_pub is not None
+            and token.key_fingerprint == crypto.public_key_id(node_pub)
+            and AttestationService.verify_token(token, service_pub)
+        )
+        if not token_valid:
             return Verdict(
                 request_id, ok=False, reason=BAD_SESSION,
-                culprit="session", evidence=[link.core()],
+                culprit="session",
+                evidence=[{
+                    "attestation_error": f"invalid token for {node_id}",
+                    "token": token.core(),
+                }],
+            )
+
+    for link in chain:
+        if not session_binding_ok(bundle, link.session_id):
+            return Verdict(
+                request_id, ok=False, reason=BAD_SESSION,
+                culprit="session",
+                evidence=[{
+                    "attestation_error": "link session mismatch",
+                    "link": link.core(),
+                }],
             )
 
     # 2. SIGNATURE — each link signed by a key known to the registry.
@@ -152,6 +244,16 @@ def verify_chain(
                 culprit=hop, evidence=[chain[i - 1].core(), chain[i].core()],
                 culprit_nodes=[chain[i - 1].node_id, chain[i].node_id],
             )
+    actual_nodes = tuple(link.node_id for link in chain)
+    if actual_nodes != policy.expected_nodes:
+        return Verdict(
+            request_id, ok=False, reason=CHAIN_BROKEN,
+            culprit="route",
+            evidence=[{
+                "expected_nodes": list(policy.expected_nodes),
+                "actual_nodes": list(actual_nodes),
+            }],
+        )
 
     # 4. CONTINUITY — what a node received equals what the previous node sent.
     #    Genesis (i=0) has input_hash=None, so continuity starts at i=1.
@@ -167,7 +269,10 @@ def verify_chain(
     # 5. POLICY — a pure forwarder must not change the payload.
     #    input != output on a forwarder is non-repudiable proof IT tampered.
     for link in chain:
-        if link.node_id in forwarder_ids and link.input_hash != link.output_hash:
+        if (
+            link.node_id in policy.forwarder_ids
+            and link.input_hash != link.output_hash
+        ):
             return Verdict(
                 request_id, ok=False, reason=NODE_TAMPER,
                 culprit=link.node_id, evidence=[link.core()],
@@ -175,12 +280,12 @@ def verify_chain(
             )
 
     # 6. REPLAY — no request-scoped counter tuple or nonce may repeat.
-    for link in chain:
-        if not replay.check_and_record(link, request_id):
-            return Verdict(
-                request_id, ok=False, reason=REPLAY,
-                culprit=link.node_id, evidence=[link.core()],
-                culprit_nodes=[link.node_id],
-            )
+    replayed = replay.check_and_record_chain(request_id, chain)
+    if replayed is not None:
+        return Verdict(
+            request_id, ok=False, reason=REPLAY,
+            culprit=replayed.node_id, evidence=[replayed.core()],
+            culprit_nodes=[replayed.node_id],
+        )
 
     return Verdict(request_id, ok=True)

@@ -1,28 +1,10 @@
-"""
-attestation.py — Phase 1: simulated attestation + session binding.
-
-WORKFLOW: VEC_Workflow.md §4.
-
-KEY IDEA (the bridge that connects "Device/Runtime Attestation" to per-request
-proofs WITHOUT attesting every request):
-  * Attest ONCE per session -> issue a signed attestation_token carrying a
-    session_id and a code `measurement`.
-  * EVERY request in that session embeds session_id in its signed links
-    (already supported: Link.session_id).
-  * The verifier checks the token once per session (not per request).
-
-This module SIMULATES a TEE: the Attestation Service is just an Ed25519 signer.
-No SGX/SEV hardware required — the *workflow* is real, only the hardware root of
-trust is stubbed. This is an explicit demo scope decision (Design Doc §7).
-
->>> IMPLEMENT the bodies marked TODO. <<<
-"""
+"""Simulated per-node attestation bound to a verifier-owned session challenge."""
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, replace
+from typing import Any, Mapping
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -32,92 +14,230 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from . import crypto
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
+class AttestationClaim:
+    """A node runtime claim submitted during one attestation ceremony."""
+
+    node_id: str
+    measurement: str
+    public_key: Ed25519PublicKey
+
+
+@dataclass(frozen=True, slots=True)
 class AttestationToken:
+    """Signed simulated-TEE statement for one node in one session."""
+
     session_id: str
     node_id: str
-    measurement: str      # hash of the node's expected code/runtime
-    valid_until: float    # epoch seconds
-    signature: str = ""   # Ed25519 over canonical(core) by the Attestation Service
+    measurement: str
+    key_fingerprint: str
+    challenge: str
+    issued_at: float
+    valid_until: float
+    signature: str = ""
 
     def core(self) -> dict[str, Any]:
-        """The signed portion of the token (everything except `signature`)."""
+        """Return the canonicalizable signed portion of this token."""
         return {
             "session_id": self.session_id,
             "node_id": self.node_id,
             "measurement": self.measurement,
+            "key_fingerprint": self.key_fingerprint,
+            "challenge": self.challenge,
+            "issued_at": self.issued_at,
             "valid_until": self.valid_until,
         }
 
+    def to_record(self) -> dict[str, Any]:
+        """Return a serializable token record."""
+        return {**self.core(), "signature": self.signature}
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestationToken":
+        """Parse an untrusted persisted token for subsequent verification."""
+        return cls(
+            session_id=record["session_id"],
+            node_id=record["node_id"],
+            measurement=record["measurement"],
+            key_fingerprint=record["key_fingerprint"],
+            challenge=record["challenge"],
+            issued_at=record["issued_at"],
+            valid_until=record["valid_until"],
+            signature=record["signature"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AttestationBundle:
+    """One attestation ceremony covering every node in a trusted route."""
+
+    session_id: str
+    challenge: str
+    tokens: tuple[AttestationToken, ...]
+
+    @property
+    def valid_until(self) -> float:
+        """Return the earliest token expiry, or zero for an empty bundle."""
+        return min((token.valid_until for token in self.tokens), default=0.0)
+
+    def to_record(self) -> dict[str, Any]:
+        """Return a serializable bundle record."""
+        return {
+            "session_id": self.session_id,
+            "challenge": self.challenge,
+            "tokens": [token.to_record() for token in self.tokens],
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestationBundle":
+        """Parse an untrusted persisted bundle for subsequent verification."""
+        return cls(
+            session_id=record["session_id"],
+            challenge=record["challenge"],
+            tokens=tuple(
+                AttestationToken.from_record(item) for item in record["tokens"]
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AttestedSession:
+    """Atomic verifier-owned challenge plus the service response to it."""
+
+    expected_challenge: str
+    bundle: AttestationBundle
+
+    def to_record(self) -> dict[str, Any]:
+        """Return the persistent verifier-owned challenge and signed response."""
+        return {
+            "expected_challenge": self.expected_challenge,
+            "bundle": self.bundle.to_record(),
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "AttestedSession":
+        """Parse persisted session state for subsequent semantic verification."""
+        return cls(
+            expected_challenge=record["expected_challenge"],
+            bundle=AttestationBundle.from_record(record["bundle"]),
+        )
+
 
 class AttestationService:
-    """
-    Simulated TEE attestation authority. Holds its own keypair; the verifier
-    trusts its public key (distribute via Registry.register_public).
-    """
+    """Simulated TEE authority that signs measurement-checked node tokens."""
 
     def __init__(
         self,
         private_key: Ed25519PrivateKey,
-        expected_measurements: Optional[dict[str, str]] = None,
+        expected_measurements: Mapping[str, str] | None = None,
     ) -> None:
         self._priv = private_key
-        # Golden code/runtime measurement per node (simulated TEE expected value,
-        # workflow §4 step 2). Nodes registered here — via this argument or
-        # register_measurement() — are STRICTLY checked from their very first
-        # attestation, so a first-mover attacker cannot define the golden value.
-        # Unregistered nodes fall back to trust-on-first-use (demo convenience).
-        self._expected: dict[str, str] = dict(expected_measurements or {})
+        self._expected = dict(expected_measurements or {})
 
     def register_measurement(self, node_id: str, measurement: str) -> None:
-        """Register the golden measurement the node's runtime must report."""
+        """Register a golden measurement without allowing silent replacement."""
+        if not node_id or not measurement:
+            raise ValueError("node id and measurement must be non-empty")
+        existing = self._expected.get(node_id)
+        if existing is not None and existing != measurement:
+            raise ValueError(f"golden measurement already registered for {node_id!r}")
         self._expected[node_id] = measurement
 
     @property
     def public_key(self) -> Ed25519PublicKey:
         return self._priv.public_key()
 
-    def attest(
+    def attest_bundle(
         self,
-        node_id: str,
-        measurement: str,
+        claims: tuple[AttestationClaim, ...],
+        *,
+        challenge: str,
         ttl_seconds: int = 3600,
-    ) -> AttestationToken:
-        """
-        Attest a node ONCE per session (workflow §4 step 2-3).
+    ) -> AttestationBundle:
+        """Validate every claim, then issue one all-node session bundle."""
+        if not challenge:
+            raise ValueError("attestation challenge must be non-empty")
+        if type(ttl_seconds) is not int or ttl_seconds <= 0:
+            raise ValueError("attestation TTL must be a positive integer")
+        if not claims:
+            raise ValueError("attestation requires at least one node claim")
 
-        Simulates a TEE quote check, then issues a signed token that opens a new
-        session; every request in that session binds to `session_id`.
-        """
-        # (simulated TEE) compare the measurement to the node's expected value.
-        expected = self._expected.setdefault(node_id, measurement)
-        if measurement != expected:
-            raise ValueError(
-                f"attestation refused: measurement mismatch for {node_id!r}"
+        node_ids = [claim.node_id for claim in claims]
+        if any(not node_id for node_id in node_ids):
+            raise ValueError("attestation node ids must be non-empty")
+        if len(set(node_ids)) != len(node_ids):
+            raise ValueError("attestation claims contain duplicate nodes")
+
+        # Validate the whole ceremony before creating any signed output.
+        for claim in claims:
+            expected = self._expected.get(claim.node_id)
+            if expected is None:
+                raise ValueError(
+                    f"no golden measurement registered for {claim.node_id!r}"
+                )
+            if claim.measurement != expected:
+                raise ValueError(
+                    f"attestation refused: measurement mismatch for {claim.node_id!r}"
+                )
+
+        session_id = crypto.new_nonce()
+        issued_at = time.time()
+        valid_until = issued_at + ttl_seconds
+        tokens: list[AttestationToken] = []
+        for claim in claims:
+            unsigned = AttestationToken(
+                session_id=session_id,
+                node_id=claim.node_id,
+                measurement=claim.measurement,
+                key_fingerprint=crypto.public_key_id(claim.public_key),
+                challenge=challenge,
+                issued_at=issued_at,
+                valid_until=valid_until,
             )
+            signature = crypto.sign(self._priv, crypto.canonical(unsigned.core()))
+            tokens.append(replace(unsigned, signature=signature))
 
-        token = AttestationToken(
-            session_id=crypto.new_nonce(),
-            node_id=node_id,
-            measurement=measurement,
-            valid_until=time.time() + ttl_seconds,
+        return AttestationBundle(
+            session_id=session_id,
+            challenge=challenge,
+            tokens=tuple(tokens),
         )
-        token.signature = crypto.sign(self._priv, crypto.canonical(token.core()))
-        return token
 
     @staticmethod
-    def verify(token: AttestationToken, service_pub: Ed25519PublicKey) -> bool:
-        """
-        Verify a token per session (workflow §4 verifier checks):
-        signature valid under the Attestation Service key AND not yet expired.
-        """
-        return (
-            crypto.verify(service_pub, crypto.canonical(token.core()), token.signature)
-            and time.time() < token.valid_until
+    def verify_token(
+        token: AttestationToken,
+        service_pub: Ed25519PublicKey,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Fail closed unless token shape, lifetime, and signature all verify."""
+        try:
+            checked_at = time.time() if now is None else now
+            structurally_valid = (
+                bool(token.session_id)
+                and bool(token.node_id)
+                and bool(token.measurement)
+                and bool(token.challenge)
+                and len(token.key_fingerprint) == 64
+                and token.valid_until > token.issued_at
+                and token.issued_at <= checked_at < token.valid_until
+            )
+        except (TypeError, ValueError):
+            return False
+        return structurally_valid and crypto.verify(
+            service_pub,
+            crypto.canonical(token.core()),
+            token.signature,
         )
 
+    # Compatibility alias for callers that verified individual tokens before
+    # per-node bundles were introduced.
+    verify = verify_token
 
-# Helper used by the verifier (workflow §7 step 1):
-def session_binding_ok(token: AttestationToken, session_id: str) -> bool:
-    """True iff the token's session_id matches the session the links reference."""
-    return token.session_id == session_id
+
+def session_binding_ok(
+    attestation: AttestationBundle | AttestationToken,
+    session_id: str,
+) -> bool:
+    """Return whether a link session matches the signed attestation session."""
+    return attestation.session_id == session_id

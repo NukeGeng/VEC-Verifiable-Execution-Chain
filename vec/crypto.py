@@ -84,6 +84,33 @@ def public_key_id(pub: Ed25519PublicKey) -> str:
     return raw.hex()
 
 
+def private_key_bytes(priv: Ed25519PrivateKey) -> bytes:
+    """Serialize an Ed25519 private key in its 32-byte raw form."""
+    return priv.private_bytes(
+        serialization.Encoding.Raw,
+        serialization.PrivateFormat.Raw,
+        serialization.NoEncryption(),
+    )
+
+
+def load_private_key(raw: bytes) -> Ed25519PrivateKey:
+    """Load a raw 32-byte Ed25519 private key."""
+    return Ed25519PrivateKey.from_private_bytes(raw)
+
+
+def public_key_bytes(pub: Ed25519PublicKey) -> bytes:
+    """Serialize an Ed25519 public key in raw form."""
+    return pub.public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+
+
+def load_public_key(raw: bytes) -> Ed25519PublicKey:
+    """Load a raw 32-byte Ed25519 public key."""
+    return Ed25519PublicKey.from_public_bytes(raw)
+
+
 def sign(priv: Ed25519PrivateKey, data: bytes) -> str:
     """Sign raw bytes, return hex signature."""
     return priv.sign(data).hex()
@@ -94,5 +121,5 @@ def verify(pub: Ed25519PublicKey, data: bytes, signature_hex: str) -> bool:
     try:
         pub.verify(bytes.fromhex(signature_hex), data)
         return True
-    except (InvalidSignature, ValueError):
+    except (InvalidSignature, TypeError, ValueError):
         return False
