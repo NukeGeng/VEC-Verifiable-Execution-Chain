@@ -24,6 +24,7 @@ import scenarios  # noqa: E402
 from scenarios import Env  # noqa: E402
 from vec import crypto  # noqa: E402
 from vec.chain import Link  # noqa: E402
+from vec.log_service import Checkpoint, TransparencyLog  # noqa: E402
 from vec.merkle import MerkleLog  # noqa: E402
 from vec.verifier import Verdict  # noqa: E402
 from vec_ai.pipeline import AnalysisResult, analyze, load_anomaly_events  # noqa: E402
@@ -67,15 +68,22 @@ def _verdict_dict(v: Verdict) -> dict[str, Any]:
     }
 
 
+def _checkpoint_record(checkpoint: Checkpoint) -> dict[str, Any]:
+    """Serialize the complete signed checkpoint for external verification."""
+    return checkpoint.to_record()
+
+
 def _log_state(env: Env) -> dict[str, Any]:
     """Current root + latest PUBLISHED checkpoint root (the signed anchor)."""
     current = env.log.current_root()
-    published = env.checkpoint.root if env.checkpoint else None
+    checkpoint = env.log.latest_checkpoint
+    published = checkpoint.root if checkpoint else None
     return {
         "root": current,
-        "size": len(env.log.tree),
+        "size": len(env.log),
         "published_root": published,
         "matches_checkpoint": published is None or current == published,
+        "checkpoint": _checkpoint_record(checkpoint) if checkpoint else None,
     }
 
 
@@ -113,10 +121,9 @@ def api_scenario(n: int) -> Any:
 def api_log() -> Any:
     """Shared transparency log: leaves + current root + published checkpoint."""
     env = ENV
-    tree = env.log.tree
     leaves = []
-    for i in range(len(tree)):
-        rec = tree.get_record(i)
+    for i in range(len(env.log)):
+        rec = env.log.get_record(i)
         is_dict = isinstance(rec, dict)
         leaves.append({
             "index": i,
@@ -134,21 +141,49 @@ def api_log_proof(index: int) -> Any:
     not the recomputed live root — so a tampered leaf shows valid=false.
     """
     env = ENV
-    tree = env.log.tree
-    if not (0 <= index < len(tree)):
+    if not (0 <= index < len(env.log)):
         return jsonify({"error": "index out of range"}), 404
-    if env.checkpoint is None:
+    checkpoint = env.log.latest_checkpoint
+    if checkpoint is None:
         return jsonify({"error": "no published checkpoint yet"}), 409
 
-    record = tree.get_record(index)
-    proof = tree.inclusion_proof(index)
-    anchor = env.checkpoint.root
+    record = env.log.get_record(index)
+    proof = env.log.inclusion_proof(index, checkpoint.tree_size)
+    anchor = checkpoint.root
     return jsonify({
         "index": index,
-        "proof": proof,
+        "record": record,
+        "proof": proof.to_record(),
+        "checkpoint": _checkpoint_record(checkpoint),
         "root": anchor,
         "current_root": env.log.current_root(),
         "valid": MerkleLog.verify_inclusion(record, proof, anchor),
+    })
+
+
+@app.route("/api/log/consistency/<int:old_size>/<int:new_size>")
+def api_log_consistency(old_size: int, new_size: int) -> Any:
+    """Return and verify append-only proof between two published snapshots."""
+    env = ENV
+    if old_size > new_size:
+        return jsonify({"error": "old size must not exceed new size"}), 400
+    old = env.log.checkpoint_at_size(old_size)
+    new = env.log.checkpoint_at_size(new_size)
+    if old is None or new is None:
+        return jsonify({"error": "checkpoint size not found"}), 404
+    proof = env.log.consistency_proof(old_size, new_size)
+    valid = TransparencyLog.verify_checkpoint_transition(
+        old,
+        new,
+        proof,
+        env.log.public_key,
+        expected_log_id=env.log.log_id,
+    )
+    return jsonify({
+        "old_checkpoint": _checkpoint_record(old),
+        "new_checkpoint": _checkpoint_record(new),
+        "proof": proof.to_record(),
+        "valid": valid,
     })
 
 

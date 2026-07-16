@@ -39,9 +39,7 @@ def load_anomaly_events(log: TransparencyLog) -> list[dict[str, Any]]:
     detector consumes. READ-ONLY.
     """
     events: list[dict[str, Any]] = []
-    tree = log.tree
-    for i in range(len(tree)):
-        record = tree.get_record(i)
+    for record in log.iter_records():
         if isinstance(record, dict) and record.get("type") == "anomaly":
             events.append({
                 "request_id": record.get("request_id", "?"),

@@ -11,7 +11,12 @@
 |---|---|---|
 | GET | `/api/scenario/<1..5>` | `{ scenario, payload, chain:[link...], verdict:{ok,reason,culprit,evidence}, log:{root, size}, anomaly? }` |
 | GET | `/api/log` | `{ root, size, leaves:[{request_id, time}] }` |
-| GET | `/api/log/proof/<index>` | `{ index, proof:[...], root, valid:true }` |
+| GET | `/api/log/proof/<index>` | `{ record, proof:{leaf_index,tree_size,hashes}, checkpoint:{...}, valid:true }` |
+| GET | `/api/log/consistency/<old_size>/<new_size>` | `{ old_checkpoint, new_checkpoint, proof:{old_size,new_size,hashes}, valid:true }` |
+
+Inclusion proofs are bound to the exact signed checkpoint `tree_size`. A client
+that retains an older checkpoint can use the consistency endpoint to verify that
+the newer signed tree is an append-only extension rather than rewritten history.
 
 Mỗi `link` serialize qua `Link.to_record()`; thêm `verified: bool` và `role` (client/middle/backend) để frontend tô màu.
 

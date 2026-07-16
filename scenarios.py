@@ -278,14 +278,18 @@ def _run_log_tamper(
     scratch_priv, _ = crypto.generate_keypair()
     scratch = TransparencyLog(scratch_priv)
     index, _ = scratch.append_record(record)
-    scratch.append_record({"request_id": "r2", "note": "another request"})
+    second_record = {"request_id": "r2", "note": "another request"}
+    scratch.append_record(second_record)
 
     cp = scratch.checkpoint()  # published, signed root over the full tree
-    proof = scratch.tree.inclusion_proof(index)
+    proof = scratch.inclusion_proof(index, cp.tree_size)
     proof_valid_before = MerkleLog.verify_inclusion(record, proof, cp.root)
 
-    scratch.tree.tamper_record(index, {**record, "chain": ["TAMPERED"]})
-    new_root = scratch.current_root()
+    # Rebuild a malicious view instead of exposing a production mutation API.
+    rewritten = TransparencyLog(scratch_priv, log_id=scratch.log_id)
+    rewritten.append_record({**record, "chain": ["TAMPERED"]})
+    rewritten.append_record(second_record)
+    new_root = rewritten.current_root()
 
     verdict = Verdict(
         request_id=result.request_id, ok=False, reason=LOG_TAMPER,

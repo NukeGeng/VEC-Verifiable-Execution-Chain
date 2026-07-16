@@ -68,8 +68,8 @@ def test_scenario_5_does_not_corrupt_shared_log() -> None:
     # Shared log grew only by the anomaly event — no leaf was rewritten.
     assert env.log.current_root() == env.checkpoint.root
     assert env.log.current_root() != root_demo_free  # anomaly appended
-    record = env.log.tree.get_record(0)
-    proof = env.log.tree.inclusion_proof(0)
+    record = env.log.get_record(0)
+    proof = env.log.inclusion_proof(0, env.checkpoint.tree_size)
     assert MerkleLog.verify_inclusion(record, proof, env.checkpoint.root)
 
 

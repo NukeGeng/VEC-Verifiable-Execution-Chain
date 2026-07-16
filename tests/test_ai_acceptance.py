@@ -41,11 +41,11 @@ def test_analyze_is_read_only_on_the_log() -> None:
     log.append_record({"request_id": "r3", "reason": "looks-like-one",
                        "payload": {"x": 1}})
 
-    before_len, before_root = len(log.tree), log.current_root()
+    before_len, before_root = len(log), log.current_root()
     events = load_anomaly_events(log)
     analyze(events)
 
-    assert len(log.tree) == before_len
+    assert len(log) == before_len
     assert log.current_root() == before_root
     assert len(events) == 2  # r3 (untyped) is excluded
 
