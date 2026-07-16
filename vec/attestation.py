@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+
+from . import crypto
 
 
 @dataclass
@@ -39,8 +41,13 @@ class AttestationToken:
     signature: str = ""   # Ed25519 over canonical(core) by the Attestation Service
 
     def core(self) -> dict[str, Any]:
-        """TODO: return signed fields (everything except `signature`)."""
-        raise NotImplementedError
+        """The signed portion of the token (everything except `signature`)."""
+        return {
+            "session_id": self.session_id,
+            "node_id": self.node_id,
+            "measurement": self.measurement,
+            "valid_until": self.valid_until,
+        }
 
 
 class AttestationService:
@@ -49,8 +56,22 @@ class AttestationService:
     trusts its public key (distribute via Registry.register_public).
     """
 
-    def __init__(self, private_key: Ed25519PrivateKey) -> None:
+    def __init__(
+        self,
+        private_key: Ed25519PrivateKey,
+        expected_measurements: Optional[dict[str, str]] = None,
+    ) -> None:
         self._priv = private_key
+        # Golden code/runtime measurement per node (simulated TEE expected value,
+        # workflow §4 step 2). Nodes registered here — via this argument or
+        # register_measurement() — are STRICTLY checked from their very first
+        # attestation, so a first-mover attacker cannot define the golden value.
+        # Unregistered nodes fall back to trust-on-first-use (demo convenience).
+        self._expected: dict[str, str] = dict(expected_measurements or {})
+
+    def register_measurement(self, node_id: str, measurement: str) -> None:
+        """Register the golden measurement the node's runtime must report."""
+        self._expected[node_id] = measurement
 
     @property
     def public_key(self) -> Ed25519PublicKey:
@@ -63,26 +84,40 @@ class AttestationService:
         ttl_seconds: int = 3600,
     ) -> AttestationToken:
         """
-        TODO (workflow §4 step 2-3):
-          * (simulate) compare `measurement` to the expected value for node_id.
-          * build an AttestationToken with a fresh session_id and valid_until.
-          * sign canonical(token.core()) with self._priv and attach signature.
-          * return the token.
+        Attest a node ONCE per session (workflow §4 step 2-3).
+
+        Simulates a TEE quote check, then issues a signed token that opens a new
+        session; every request in that session binds to `session_id`.
         """
-        raise NotImplementedError
+        # (simulated TEE) compare the measurement to the node's expected value.
+        expected = self._expected.setdefault(node_id, measurement)
+        if measurement != expected:
+            raise ValueError(
+                f"attestation refused: measurement mismatch for {node_id!r}"
+            )
+
+        token = AttestationToken(
+            session_id=crypto.new_nonce(),
+            node_id=node_id,
+            measurement=measurement,
+            valid_until=time.time() + ttl_seconds,
+        )
+        token.signature = crypto.sign(self._priv, crypto.canonical(token.core()))
+        return token
 
     @staticmethod
     def verify(token: AttestationToken, service_pub: Ed25519PublicKey) -> bool:
         """
-        TODO (workflow §4 verifier checks):
-          * signature valid under service_pub
-          * time.time() < token.valid_until
-        Return True/False.
+        Verify a token per session (workflow §4 verifier checks):
+        signature valid under the Attestation Service key AND not yet expired.
         """
-        raise NotImplementedError
+        return (
+            crypto.verify(service_pub, crypto.canonical(token.core()), token.signature)
+            and time.time() < token.valid_until
+        )
 
 
 # Helper used by the verifier (workflow §7 step 1):
 def session_binding_ok(token: AttestationToken, session_id: str) -> bool:
-    """TODO: True iff token.session_id == session_id (and any extra policy)."""
-    raise NotImplementedError
+    """True iff the token's session_id matches the session the links reference."""
+    return token.session_id == session_id

@@ -12,6 +12,7 @@ Wraps merkle.MerkleLog and adds:
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from . import crypto
 from .merkle import MerkleLog
 
 
@@ -31,8 +33,12 @@ class Checkpoint:
     signature: str = ""
 
     def core(self) -> dict[str, Any]:
-        """TODO: signed fields (everything except signature)."""
-        raise NotImplementedError
+        """The signed portion of the checkpoint (everything except signature)."""
+        return {
+            "tree_size": self.tree_size,
+            "root": self.root,
+            "timestamp": self.timestamp,
+        }
 
 
 class TransparencyLog:
@@ -48,22 +54,32 @@ class TransparencyLog:
 
     def append_record(self, record: Any) -> tuple[int, list[tuple[str, str]]]:
         """
-        TODO (workflow §6 step 1-4): append `record`, return (index, inclusion_proof).
-        Use self._tree.append(...) and self._tree.inclusion_proof(...).
+        Append `record` (workflow §6 step 1-4); return (index, inclusion_proof).
+        The proof lets an external party verify the record is in the log without
+        trusting the operator.
         """
-        raise NotImplementedError
+        index = self._tree.append(record)
+        proof = self._tree.inclusion_proof(index)
+        return index, proof
 
     def checkpoint(self) -> Checkpoint:
         """
-        TODO (workflow §6 step 5-7): build Checkpoint{tree_size=len(tree),
-        root=tree.root(), timestamp=now}, sign canonical(core) with self._key.
+        Publish a signed checkpoint over the current tree (workflow §6 step 5-7).
+        The signed {tree_size, root, timestamp} is an undeniable snapshot of
+        history at this point.
         """
-        raise NotImplementedError
+        cp = Checkpoint(
+            tree_size=len(self._tree),
+            root=self._tree.root(),
+            timestamp=time.time(),
+        )
+        cp.signature = crypto.sign(self._key, crypto.canonical(cp.core()))
+        return cp
 
     @staticmethod
     def verify_checkpoint(cp: Checkpoint, log_pub: Ed25519PublicKey) -> bool:
-        """TODO: verify checkpoint signature under log_pub."""
-        raise NotImplementedError
+        """Verify the checkpoint signature under the log's public key."""
+        return crypto.verify(log_pub, crypto.canonical(cp.core()), cp.signature)
 
     def current_root(self) -> str:
         return self._tree.root()

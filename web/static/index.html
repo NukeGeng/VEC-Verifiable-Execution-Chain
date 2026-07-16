@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VEC — Verifiable Execution Chain</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>🔗 VEC — Verifiable Execution Chain</h1>
+    <p class="sub">Chứng minh request đi qua <b>client → middle → backend</b> có bị node nào sửa không, và <b>node nào sửa</b>.</p>
+  </header>
+
+  <section class="controls">
+    <button class="scn" data-n="1">1 · Honest</button>
+    <button class="scn" data-n="2">2 · Node tamper</button>
+    <button class="scn" data-n="3">3 · Lying hop</button>
+    <button class="scn" data-n="4">4 · Forged</button>
+    <button class="scn danger" data-n="5">5 · Log tamper</button>
+    <button id="reset" class="ghost">↺ Reset log</button>
+  </section>
+
+  <main>
+    <div class="col">
+      <div id="verdict" class="verdict">Chọn một kịch bản để bắt đầu.</div>
+
+      <h2>Chuỗi bằng chứng</h2>
+      <div id="chain" class="chain-strip"></div>
+
+      <h2>Payload diff (gốc → tới backend)</h2>
+      <div id="diff" class="diff"></div>
+    </div>
+
+    <div class="col">
+      <h2>Merkle Transparency Log</h2>
+      <div id="log-root" class="log-root"></div>
+      <div id="log-leaves" class="leaves"></div>
+
+      <h2>Sự kiện (AnomalyEvent đã ký)</h2>
+      <div id="events" class="events"></div>
+    </div>
+  </main>
+
+  <section class="ai">
+    <div class="ai-head">
+      <h2>🤖 AI Threat Analysis</h2>
+      <span class="advisory">Advisory — phân tích META, KHÔNG phải bằng chứng</span>
+      <span id="ai-source" class="ai-src"></span>
+      <button id="ai-run" class="ghost">Chạy phân tích AI</button>
+    </div>
+    <div class="ai-grid">
+      <div>
+        <h3>Node findings</h3>
+        <div id="ai-nodes" class="ai-nodes"><div class="empty">Bấm "Chạy phân tích AI".</div></div>
+      </div>
+      <div>
+        <h3>Campaigns</h3>
+        <div id="ai-campaigns" class="ai-campaigns"></div>
+        <h3>Báo cáo AI</h3>
+        <pre id="ai-report" class="ai-report"></pre>
+      </div>
+    </div>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>
