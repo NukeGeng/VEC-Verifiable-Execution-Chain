@@ -75,7 +75,6 @@ def verify_chain(
     request_id: str,
     chain: list[Link],
     policy: VerificationPolicy,
-    forwarder_ids: set[str],
     registry: Registry,
     token: AttestationToken,
     service_pub,
@@ -93,7 +92,7 @@ def verify_chain(
                      link[i].prev_link_hash == link[i-1].digest()
                      -> CHAIN_BROKEN @i
       4. CONTINUITY: link[i].input_hash == link[i-1].output_hash    -> TAMPER_HOP @(i-1->i)
-      5. POLICY    : for node_id in forwarder_ids: input_hash == output_hash
+      5. POLICY    : for node_id in policy.forwarder_ids: input_hash == output_hash
                      -> else NODE_TAMPER @node_id   (its signature = non-repudiable proof)
       6. REPLAY    : replay.check_and_record(link) for every link  -> else REPLAY @node
 
@@ -181,7 +180,10 @@ def verify_chain(
     # 5. POLICY — a pure forwarder must not change the payload.
     #    input != output on a forwarder is non-repudiable proof IT tampered.
     for link in chain:
-        if link.node_id in forwarder_ids and link.input_hash != link.output_hash:
+        if (
+            link.node_id in policy.forwarder_ids
+            and link.input_hash != link.output_hash
+        ):
             return Verdict(
                 request_id, ok=False, reason=NODE_TAMPER,
                 culprit=link.node_id, evidence=[link.core()],

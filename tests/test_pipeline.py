@@ -44,19 +44,19 @@ def _bootstrap():
 
 def _verify(ids, reg, svc_pub, token, result):
     return verify_chain(
-        result.request_id, result.links, POLICY, result.forwarder_ids,
+        result.request_id, result.links, POLICY,
         reg, token, svc_pub, ReplayGuard(),
     )
 
 
 def _tamper_once(ids, reg, svc_pub, token, verifier_priv, log):
     """A real request where middle modifies payload -> NODE_TAMPER @middle."""
-    client = Node(ids["client"], is_forwarder=False)
+    client = Node(ids["client"])
     middle = Node(
         ids["middle"], transform=lambda p: {**p, "amount": 999_999},
-        honest_report=True, is_forwarder=True,
+        honest_report=True,
     )
-    backend = Node(ids["backend"], is_forwarder=False)
+    backend = Node(ids["backend"])
     result = build_chain(client, [middle, backend], PAYLOAD,
                          session_id=token.session_id)
     verdict = _verify(ids, reg, svc_pub, token, result)
@@ -66,9 +66,9 @@ def _tamper_once(ids, reg, svc_pub, token, verifier_priv, log):
 
 def _forge_once(ids, reg, svc_pub, token, verifier_priv, log, node_id):
     """A real request with a link signed by an unknown node -> FORGED @node_id."""
-    client = Node(ids["client"], is_forwarder=False)
-    middle = Node(ids["middle"], is_forwarder=True)
-    backend = Node(ids["backend"], is_forwarder=False)
+    client = Node(ids["client"])
+    middle = Node(ids["middle"])
+    backend = Node(ids["backend"])
     result = build_chain(client, [middle, backend], PAYLOAD,
                          session_id=token.session_id)
     evil = Identity.create(node_id)

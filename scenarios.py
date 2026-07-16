@@ -118,12 +118,11 @@ def make_chain(
 ) -> ChainResult:
     """Run one request client -> middle -> backend under the current session."""
     token = fresh_token(env)
-    client = Node(env.ids["client"], is_forwarder=False)
+    client = Node(env.ids["client"])
     middle = Node(
         env.ids["middle"], transform=transform, honest_report=honest_report,
-        is_forwarder=True,
     )
-    backend = Node(env.ids["backend"], is_forwarder=False)
+    backend = Node(env.ids["backend"])
     return build_chain(
         client, [middle, backend], PAYLOAD, session_id=token.session_id
     )
@@ -148,7 +147,7 @@ def forge_link(orig: Link, signer: Identity) -> Link:
 def verify(env: Env, result: ChainResult) -> Verdict:
     """Audit a chain with the env's persistent replay guard."""
     return verify_chain(
-        result.request_id, result.links, env.policy, result.forwarder_ids,
+        result.request_id, result.links, env.policy,
         env.reg, env.token, env.svc_pub, env.guard,
     )
 

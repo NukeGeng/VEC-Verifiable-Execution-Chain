@@ -143,8 +143,8 @@ class Node:
     honest_report:  if False, the node LIES in its link: it signs output_hash =
                     hash(payload_in) while actually forwarding a modified payload.
                     Used to demonstrate the "silent tamper" detection path.
-    is_forwarder:   policy flag. True => this node is not allowed to change the
-                    payload, so the verifier enforces input_hash == output_hash.
+    Whether this node may transform payloads is verifier-owned trusted policy,
+    not mutable node/request metadata (see `vec.policy`).
     """
 
     def __init__(
@@ -152,12 +152,10 @@ class Node:
         identity: Identity,
         transform: Optional[Callable[[Any], Any]] = None,
         honest_report: bool = True,
-        is_forwarder: bool = True,
     ) -> None:
         self.identity = identity
         self.transform = transform
         self.honest_report = honest_report
-        self.is_forwarder = is_forwarder
 
     @property
     def name(self) -> str:
@@ -200,8 +198,6 @@ class ChainResult:
     original_payload: Any
     delivered_payload: Any          # what the backend actually received
     links: list[Link] = field(default_factory=list)
-    # which node_ids are pure forwarders (policy: must not modify payload)
-    forwarder_ids: set[str] = field(default_factory=set)
     request_id: str = ""
     session_id: str = ""
 
@@ -259,8 +255,6 @@ def build_chain(
     )
 
     links = [genesis]
-    forwarder_ids = {n.name for n in hops if n.is_forwarder}
-
     current_payload = payload
     prev_link = genesis
     counter = 1
@@ -276,7 +270,6 @@ def build_chain(
         original_payload=payload,
         delivered_payload=current_payload,
         links=links,
-        forwarder_ids=forwarder_ids,
         request_id=request_id,
         session_id=session_id,
     )

@@ -51,18 +51,17 @@ def _bootstrap():
 def _build(ids, token, *, transform=None, honest_report=True, session_id=None):
     """Run a request client -> middle -> backend with the given middle behaviour."""
     session_id = session_id or token.session_id
-    client = Node(ids["client"], is_forwarder=False)
+    client = Node(ids["client"])
     middle = Node(
         ids["middle"], transform=transform, honest_report=honest_report,
-        is_forwarder=True,
     )
-    backend = Node(ids["backend"], is_forwarder=False)
+    backend = Node(ids["backend"])
     return build_chain(client, [middle, backend], PAYLOAD, session_id=session_id)
 
 
 def _verify(result, reg, svc_pub, token, guard=None):
     return verify_chain(
-        result.request_id, result.links, POLICY, result.forwarder_ids,
+        result.request_id, result.links, POLICY,
         reg, token, svc_pub, guard or ReplayGuard(),
     )
 
@@ -173,7 +172,7 @@ def test_empty_chain_is_rejected():
     ids, reg, svc_pub, token = _bootstrap()
 
     verdict = verify_chain(
-        "req-empty", [], POLICY, set(), reg, token, svc_pub, ReplayGuard()
+        "req-empty", [], POLICY, reg, token, svc_pub, ReplayGuard()
     )
     assert verdict.ok is False
     assert verdict.reason == CHAIN_BROKEN
@@ -222,9 +221,8 @@ def test_reordered_registered_nodes_are_rejected():
     """Known signatures do not authorize a route different from policy."""
     ids, reg, svc_pub, token = _bootstrap()
     result = build_chain(
-        Node(ids["client"], is_forwarder=False),
-        [Node(ids["backend"], is_forwarder=False),
-         Node(ids["middle"], is_forwarder=True)],
+        Node(ids["client"]),
+        [Node(ids["backend"]), Node(ids["middle"])],
         PAYLOAD,
         session_id=token.session_id,
     )
